@@ -6,3 +6,4 @@ matplotlib
 pandas
 openpyxl
 python-docx
+pytest

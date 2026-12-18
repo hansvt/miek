@@ -29,10 +29,11 @@ python -m porepair analyze --out out --points points.json --oct-mm 10x10
 ```
 
 ## Belangrijkste opties
-`detect`: `--imm-channel red|green|blue` · `--oct-tophat 9` · `--imm-tophat 11`
-· `--min-dist 14` · `--oct-thr / --imm-thr` (vaste drempel i.p.v. adaptief).
-`analyze`: `--oct-mm 10x10` (fysieke OCT-grootte, voor µm) · `--transform affine|similarity|tps`
-· `--match-frac 0.45` (matchstraal als fractie van de poriën-afstand).
+`detect`: `--imm-channel red|green|blue` · `--oct-tophat` (default auto: 0.15 × gemeten ridge-periode) · `--imm-tophat 11`
+· `--min-dist` (OCT default auto: 0.24 × ridge-periode; immuno top-hat 14) · `--oct-thr / --imm-thr` (vaste drempel i.p.v. adaptief).
+`analyze`: `--oct-mm 10x10` (fysieke OCT-grootte, voor µm) · `--transform auto|similarity|affine|tps` (default auto = laagste leave-one-out-fout)
+· `--match-radius auto|fixed|<px>` (default auto = meeste gedeelde poriën boven toeval)
+· `--match-frac 0.45` (alleen bij `fixed`: matchstraal als fractie van de poriën-afstand).
 
 ## Uitvoer (in `--out`)
 - **`report.html`** — net, zelfstandig rapport (drie doelstellingen, figuren + tabellen ingebed);
@@ -50,8 +51,15 @@ python -m porepair analyze --out out --points points.json --oct-mm 10x10
 - `imm_pores_regions.png` / `imm_pores.png` — immuno-detectie: region + top-hat (WI-1)
 - `oct_pts.npy`, `imm_pts*.npy`, `*_valid.npy`, `imm_equiv_radius.npy` — detecties/maskers
 - `point_picker.html` — de landmark-tool (bij CLI-flow)
+- `imm_curator.html` — immuno-poriën handmatig bijwerken (`--imm-points`)
+- `imm_annotate.html` — grondwaarheid in patches → `gt_points.json` (voor `score` / `sweep`)
+- `fair_region_mask.png` — eerlijk gebied in het immuno-frame
+- `detection_score.json`, `detection_sweep.json/.csv`, `fig_sweep.png` — na `score` / `sweep`
 
-Extra CLI: `python -m porepair view --out DIR` (herbouw viewer). Analyze-flags:
+Extra CLI: `python -m porepair view --out DIR` (herbouw viewer) · `curate` / `annotate --out DIR`
+(herbouw curator / annotatiepagina) · `score --out DIR --gt gt_points.json` (precisie/recall/F1 van de
+immuno-detectie per patch, tolerantie ½ poriediameter, één-op-één) · `sweep --out DIR [--gt ...]`
+(detectie opnieuw over drempel × poriediameter; telling + F1 per instelling). Analyze-flags:
 `--refine-pores` (WI-2), `--match-margin-k` (WI-4), `--imm-detect`/`--imm-circularity`/`--imm-min-area` (WI-1).
 
 Het rapport is gestructureerd naar de doelstellingen: **1** telling in de AOI (OCT-area, zelfde

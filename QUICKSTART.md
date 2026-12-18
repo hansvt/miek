@@ -32,10 +32,13 @@ in beide beelden overeenkomt.
 - Klik een herkenbaar punt in **OCT** (links), dan hetzelfde punt in **immunolabel** (rechts).
   Herhaal **4–8 paren**, goed verspreid. Per beeld: slepen = pannen · wiel = zoomen ·
   ⟲/⟳ + schuif = roteren · "passend" = terug.
-- Stel **OCT-grootte** (mm) en **transform** (affine) in.
+- Stel **OCT-grootte** (mm) en **transform** in (default **auto**: het type met de laagste
+  *leave-one-out*-fout; de statusregel toont die fout per type).
 - **Bereken overlay →** fit de transform en toont de overlay: OCT (magenta) op immuno (groen),
   met het **overeenkomende gebied (AOI)** in oranje omlijnd — dit is precies het gebied waarin
-  in stap 3 wordt geënhanced en geteld.
+  in stap 3 wordt geënhanced en gedetecteerd. **Blauw** = het **eerlijke gebied**: het deel van de
+  AOI waar het immuno-beeld afdruk-signaal heeft (alleen daar kunnen beide methodes een porie zien).
+  Volgt blauw de afdruk niet goed, pas dan **signaal-drempel** aan (standaard 0.25; lager = ruimer).
 - Niet goed? **← Punten aanpassen** om terug te gaan en te herzien.
 - **Volgende: poriën detecteren →** als de overlay klopt.
 
@@ -46,7 +49,11 @@ in beide beelden overeenkomt.
   klik **↻ her-detecteer**. Herhaal tot de poriën goed gemarkeerd staan (verschilt per beeld).
 - **(optioneel) extra beperking** — teken een **▭ rechthoek** of **⬠ polygoon** bovenop het
   overeenkomende gebied als je nog specifieker wilt selecteren; **✕ wissen** reset.
-- Stel **match k**, **poriën-verfijning** en **match-methode** (mutual-nn/matlab) in.
+- **OCT-detectie**: top-hat, min-afstand en drempel staan op `auto` (afgeleid van de gemeten
+  ridge-periode, die naast de knop wordt getoond); vul een getal in en klik **↻ her-detecteer OCT** om te overschrijven.
+- Stel **match-straal** (standaard **auto**: de straal met de meeste gedeelde poriën *boven toeval*;
+  `vast` = oude formule met **halo k**; of een getal in px), **poriën-verfijning** en
+  **match-methode** (mutual-nn/matlab) in.
 - **Analyse + opslaan** — kies een map; het rapport opent automatisch.
 
 ### Handmatig bijwerken (vangnet)
@@ -55,6 +62,17 @@ weg / voeg toe (de knop wisselt de modus) → **exporteer** → `curated_points.
 ```bash
 python -m porepair analyze --out OUT --points OUT\points.json --imm-points OUT\curated_points.json --oct-mm 10x10
 ```
+
+### Hoe goed is de immuno-detectie? (grondwaarheid)
+Open **`imm_annotate.html`** uit de outputmap → **▭ nieuwe patch** (twee hoeken klikken) → klik
+**elke** porie in de patch (klik op een markering = weghalen). De auto-detecties zijn standaard
+verborgen, zodat je annotatie niet door de detector wordt gestuurd. Doe 1–2 patches van ~50–100
+poriën (één in een helder deel, één in een dimmer deel) → **exporteer** → `gt_points.json`. Dan:
+```bash
+python -m porepair score --out OUT --gt OUT\gt_points.json   # precisie / recall / F1 per patch
+python -m porepair sweep --out OUT --gt OUT\gt_points.json   # telling + F1 per drempel × poriediameter (~1 min)
+```
+Beide voegen een sectie **Detectiegevoeligheid** aan `report.html` toe.
 
 ---
 
@@ -65,11 +83,12 @@ python -m porepair detect  --oct images\oct.jpg --imm images\immuno.jpg --out ou
 python -m porepair analyze --out out --points points.json --oct-mm 10x10
 ```
 Handige extra commando's: `python -m porepair view --out out` (overlay-viewer herbouwen),
-`python -m porepair curate --out out` (curator herbouwen).
+`python -m porepair curate --out out` (curator herbouwen), `python -m porepair annotate --out out`
+(annotatiepagina herbouwen), `score` / `sweep` (zie hierboven).
 
 Belangrijkste opties — `detect`: `--imm-detect region|tophat`, `--imm-region`, `--merged-blobs split|reject`,
-`--imm-circularity/--imm-min-area-frac/--imm-max-area-frac`. `analyze`: `--transform affine|similarity|tps`,
-`--match-margin-k`, `--refine-pores`, `--imm-points`.
+`--imm-circularity/--imm-min-area-frac/--imm-max-area-frac`. `analyze`: `--transform auto|similarity|affine|tps` (default auto),
+`--match-radius auto|fixed|<px>` (default auto), `--match-margin-k`, `--refine-pores`, `--imm-points`.
 
 ---
 
@@ -78,11 +97,15 @@ Belangrijkste opties — `detect`: `--imm-detect region|tophat`, `--imm-region`,
   registratie, immuno-annotatie.
 - **`overlay_viewer.html`** — interactieve overlay (zoom/roteren, cross-fade OCT↔immuno).
 - **`imm_curator.html`** — handmatige poriën-curatie.
+- **`imm_annotate.html`** — grondwaarheid annoteren in patches (voor `score` / `sweep`).
+- **`fair_region_mask.png`** — het eerlijke gebied (immuno-frame); `detection_score.json`,
+  `detection_sweep.json/.csv`, `fig_sweep.png` na `score` / `sweep`.
 - **`results.xlsx`** — alle cijfers per blad · **`protocol.docx`** — methodenbeschrijving.
 - Controlebeelden: `imm_optimized.png`, `imm_rejected.png` (behouden vs. verworpen),
   `analysis.png`, `overlay.png` / `overlay_aoi.png`, genummerde kaarten, NN-tabellen (`*_nn.csv`).
 
 ## Let op
 - Fysieke maten komen uit de **OCT-kalibratie** (`--oct-mm`, standaard 10×10 mm) — controleer per dataset.
-- Immuno-detectie is een **ondergrens** (dimmer signaal); vergelijk in het eerlijke gebied (AOI).
+- Immuno-detectie is een **ondergrens** (dimmer signaal); vergelijk in het **eerlijke gebied** (AOI ∩ immuno-signaal);
+  het rapport geeft tellingen, matching en dichtheid voor AOI én eerlijk gebied.
 - "316 poriën" uit de referentie is een **indicatie**, geen doel — de visuele controle is leidend.

@@ -18,7 +18,7 @@ from tkinter import filedialog, messagebox, ttk
 
 from . import detect as D
 from . import analyze as A
-from .transform import Transform
+from .transform import select_transform
 
 CW, CH = 620, 660          # canvas size per panel
 
@@ -240,6 +240,7 @@ class App:
         self.oct_valid = None        # OCT valid-tissue mask (oct frame)
         self.roi_mask = None         # mapped OCT footprint in the immuno frame
         self.aoi_mask = None         # the corresponding region = roi (overlay-defined; used for detection)
+        self.fair_mask = None        # AOI ∩ immuno signal ("eerlijk gebied"; Stage 2), for reporting
 
         self.manual_mask = None      # optional extra manual restriction within the AOI
         self.region_mode = None      # None | 'rect' | 'poly' (step-3 immuno panel drawing)
@@ -316,7 +317,7 @@ class App:
     def _invalidate_from_images(self):
         """A (re)loaded image invalidates everything downstream: overlay + detections."""
         self.transform = None
-        self.roi_mask = self.aoi_mask = None
+        self.roi_mask = self.aoi_mask = self.fair_mask = None
         self.pairs.clear(); self.pending = None; self.expect = "o"
         self.det_o = self.det_i_reg = self.det_i_top = self.det_i = None
 
@@ -349,9 +350,12 @@ class App:
         tk.Label(ctr, text="OCT-grootte (mm):", fg="#ccc", bg="#111").pack(side="left", padx=(16, 2))
         self.mm_var = tk.StringVar(value="10x10")
         tk.Entry(ctr, textvariable=self.mm_var, width=7).pack(side="left")
+        tk.Label(ctr, text="signaal-drempel:", fg="#ccc", bg="#111").pack(side="left", padx=(10, 2))
+        self.signal_var = tk.StringVar(value=str(A.SIGNAL_FRAC))
+        tk.Entry(ctr, textvariable=self.signal_var, width=5).pack(side="left")
         tk.Label(ctr, text="transform:", fg="#ccc", bg="#111").pack(side="left", padx=(10, 2))
-        self.tf_var = tk.StringVar(value="affine")
-        ttk.Combobox(ctr, textvariable=self.tf_var, values=["affine", "similarity", "tps"],
+        self.tf_var = tk.StringVar(value="auto")
+        ttk.Combobox(ctr, textvariable=self.tf_var, values=["auto", "similarity", "affine", "tps"],
                      width=10, state="readonly").pack(side="left")
 
         mid = tk.Frame(self.f2_pick, bg="#111"); mid.pack(side="top", fill="both", expand=True, padx=6, pady=4)
@@ -370,7 +374,7 @@ class App:
         self.l2_stats = tk.Label(self.f2_review, text="", fg="#ccc", bg="#111", justify="left", anchor="w")
         self.l2_stats.pack(side="bottom", fill="x", padx=10)
         rmid = tk.Frame(self.f2_review, bg="#111"); rmid.pack(side="top", fill="both", expand=True, padx=6, pady=4)
-        self.p2_overlay = Panel(rmid, "Overlay (OCT magenta op immuno groen; oranje = overeenkomend gebied)", "o", self)
+        self.p2_overlay = Panel(rmid, "Overlay (OCT magenta op immuno groen; oranje = overeenkomend gebied; blauw = eerlijk gebied: AOI met immuno-signaal)", "o", self)
         self.p2_overlay.frame.pack(padx=4)
 
         self.f2_pick.pack(fill="both", expand=True)   # default sub-view
@@ -436,16 +440,18 @@ class App:
         O_lm = np.array([p["o"] for p in self.pairs], float)
         I_lm = np.array([p["i"] for p in self.pairs], float)
         try:
-            T = Transform(self.tf_var.get(), O_lm, I_lm)
+            T, tsel = select_transform(self.tf_var.get(), O_lm, I_lm)
         except Exception as e:
             messagebox.showerror("porepair", f"Kon transform niet fitten:\n{e}"); return
         oct_gray = cv2.cvtColor(self.oct_bgr, cv2.COLOR_BGR2GRAY)
-        imm_gray = self.imm_bgr[:, :, 2]
         oct_valid = D._valid_oct(oct_gray)
-        Hh, Ww = imm_gray.shape
-        # The region is defined SOLELY by the registration overlay: the mapped OCT footprint.
-        # (No separate print-body detection — that could pick the wrong area; the overlay decides.)
-        roi, _ = A.compute_aoi(T, oct_valid, np.ones((Hh, Ww), np.uint8), Hh, Ww)
+        # The detection region (AOI) is defined SOLELY by the overlay: the mapped OCT footprint.
+        # The fair region (AOI ∩ immuno signal) is computed alongside for reporting only.
+        sf = self._signal_frac()
+        if sf is None:
+            return
+        roi, fair = A.compute_regions(T, oct_valid, self.imm_bgr, sf)
+        self.fair_mask = fair
 
         self.transform, self.oct_valid = T, oct_valid
         self.roi_mask = self.aoi_mask = roi
@@ -456,19 +462,55 @@ class App:
         preview = self._build_overlay_preview()
         self.p2_overlay.set_image(preview)
         info = T.describe()
+        how = "auto: laagste LOO" if tsel["selection"] == "auto" else "handmatig"
+        loo = (f"fout op weggelaten punt (LOO) {tsel['loo_mean_px']:.1f} px gem "
+               f"(max {tsel['loo_max_px']:.1f})" if tsel["loo_mean_px"] is not None
+               else "LOO n.v.t. (te weinig punten)")
+        others = " · ".join(f"{c['kind']} {c['loo_mean_px']}" for c in tsel["comparison"]
+                            if c["loo_mean_px"] is not None)
         self.l2_stats.config(text=(
-            f"Transform {info['kind']}: residu {info['residual_mean_px']:.1f} px gem "
-            f"(max {info['residual_max_px']:.1f}), schaal {info['scale']:.3f}, rotatie "
-            f"{info['rotation_deg']:.1f}°, {info['n_points']} punten.\n"
-            f"Overeenkomend gebied (oranje) = {int(roi.sum())} px². Controleer of dit gebied écht "
-            f"op de afdruk ligt; poriën worden hierbinnen geteld."))
-        if info["residual_mean_px"] > 25:
+            f"Transform {info['kind']} ({how}): {loo}; fit-residu {info['residual_mean_px']:.1f} px. "
+            f"Schaal {info['scale']:.3f}, rotatie {info['rotation_deg']:.1f}°, {info['n_points']} punten."
+            f"{f'  [LOO gem. per type: {others}]' if others else ''}\n"
+            f"{self._area_text(oct_valid, roi, fair)} Controleer of het blauwe gebied de afdruk volgt; "
+            f"poriën worden in de AOI gedetecteerd en voor AOI én eerlijk gebied gerapporteerd."))
+        if (tsel["loo_mean_px"] if tsel["loo_mean_px"] is not None else info["residual_mean_px"]) > 25:
             self.l2_stats.config(fg="#f80")
-            messagebox.showwarning("porepair", "Hoog residu — controleer de ankerpunten (meer/beter verspreid).")
+            messagebox.showwarning("porepair", "Hoge registratiefout (LOO) — controleer de ankerpunten (meer/beter verspreid).")
         else:
             self.l2_stats.config(fg="#ccc")
         self._show_step2_review()
         self.status.config(text="Overlay berekend — controleer het overeenkomende gebied.")
+
+    def _radius_mode(self):
+        """'auto' | 'fixed' | radius in px, from the step-3 'match-straal' field."""
+        try:
+            return A.parse_radius_mode(self.radius_var.get())
+        except ValueError:
+            messagebox.showerror("porepair", "match-straal moet 'auto', 'vast' of een getal (px) zijn.")
+            return None
+
+    def _signal_frac(self):
+        try:
+            v = float(self.signal_var.get())
+            if not 0.0 < v < 1.0:
+                raise ValueError
+            return v
+        except ValueError:
+            messagebox.showerror("porepair", "signaal-drempel moet een getal tussen 0 en 1 zijn (standaard 0.25).")
+            return None
+
+    def _area_text(self, oct_valid, roi, fair):
+        """AOI and fair-region area in mm² (OCT calibration), as shown in step 2."""
+        try:
+            a, b = self.mm_var.get().lower().split("x")
+            H, W = oct_valid.shape
+            aoi_mm2 = float(oct_valid.sum()) * (float(a) * 1000 / W) * (float(b) * 1000 / H) / 1e6
+        except Exception:
+            return "AOI (oranje) · eerlijk gebied = AOI met immuno-signaal (blauw)."
+        frac = float(fair.sum()) / max(float(roi.sum()), 1.0)
+        return (f"AOI (oranje) {aoi_mm2:.1f} mm² · eerlijk gebied = AOI met immuno-signaal (blauw) "
+                f"{aoi_mm2 * frac:.1f} mm² ({100 * frac:.0f}%).")
 
     def _build_overlay_preview(self):
         T = self.transform
@@ -486,7 +528,10 @@ class App:
             cv2.circle(over, (px, py), 9, (255, 255, 0), 2)
             cv2.circle(over, (int(ix), int(iy)), 5, (0, 255, 255), -1)
         cnts, _ = cv2.findContours(self.aoi_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        cv2.drawContours(over, cnts, -1, (255, 120, 0), 2)
+        cv2.drawContours(over, cnts, -1, (0, 140, 255), 2)                 # AOI: orange
+        if self.fair_mask is not None and self.fair_mask.any():
+            cnts, _ = cv2.findContours(self.fair_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            cv2.drawContours(over, cnts, -1, (255, 160, 0), 2)             # fair region: blue
         ys, xs = np.where(self.aoi_mask > 0)
         if len(xs):
             x0, y0 = max(0, xs.min() - 30), max(0, ys.min() - 30)
@@ -524,6 +569,19 @@ class App:
         tk.Button(dc, text="↻ her-detecteer", command=self.redetect_imm).pack(side="left", padx=10)
         self.det_info = tk.Label(dc, text="", fg="#9cf", bg="#111"); self.det_info.pack(side="left")
 
+        oc = tk.Frame(f, bg="#111"); oc.pack(fill="x", padx=6, pady=2)
+        tk.Label(oc, text="OCT-detectie:", fg="#ccc", bg="#111").pack(side="left")
+        self.oct_tophat = tk.StringVar(value="auto")    # auto = derived from the ridge period
+        self.oct_mindist = tk.StringVar(value="auto")
+        self.oct_thr = tk.StringVar(value="auto")       # auto = knee of the count curve
+        for lbl, var in [("top-hat px", self.oct_tophat), ("min-afstand px", self.oct_mindist),
+                         ("drempel", self.oct_thr)]:
+            tk.Label(oc, text=lbl, fg="#ccc", bg="#111").pack(side="left", padx=(8, 1))
+            tk.Entry(oc, textvariable=var, width=6).pack(side="left")
+        tk.Label(oc, text="(auto = uit de ridge-periode / knik)", fg="#888", bg="#111").pack(side="left", padx=4)
+        tk.Button(oc, text="↻ her-detecteer OCT", command=self.redetect_oct).pack(side="left", padx=10)
+        self.oct_info = tk.Label(oc, text="", fg="#9cf", bg="#111"); self.oct_info.pack(side="left")
+
         dc2 = tk.Frame(f, bg="#111"); dc2.pack(fill="x", padx=6, pady=2)
         tk.Label(dc2, text="Extra beperking binnen het gebied (optioneel):", fg="#ccc", bg="#111").pack(side="left")
         self.bRect = tk.Button(dc2, text="▭ rechthoek", command=lambda: self.toggle_region("rect")); self.bRect.pack(side="left")
@@ -537,7 +595,13 @@ class App:
                  bg="#0a3d62", fg="white").pack(side="right")
 
         settings = tk.Frame(f, bg="#111"); settings.pack(side="bottom", fill="x", padx=8, pady=2)
-        tk.Label(settings, text="match k:", fg="#ccc", bg="#111").pack(side="left")
+        tk.Label(settings, text="match-straal:", fg="#ccc", bg="#111").pack(side="left")
+        self.radius_var = tk.StringVar(value="auto")
+        ttk.Combobox(settings, textvariable=self.radius_var, values=["auto", "vast"],
+                     width=6).pack(side="left", padx=(2, 2))
+        tk.Label(settings, text="(auto = meeste boven toeval · vast = formule · of een getal in px)",
+                 fg="#888", bg="#111").pack(side="left", padx=(0, 10))
+        tk.Label(settings, text="halo k (vast):", fg="#ccc", bg="#111").pack(side="left")
         self.margin_k = tk.StringVar(value="0.5")
         tk.Entry(settings, textvariable=self.margin_k, width=4).pack(side="left", padx=(2, 10))
         self.refine_var = tk.BooleanVar(value=False)
@@ -575,9 +639,7 @@ class App:
         if self.transform is None:
             return
         if self.det_o is None:                       # detect OCT pores once (this is step 3)
-            self.status.config(text="OCT-poriën detecteren…"); self.root.update()
-            self.det_o = D.detect(self.oct_bgr, mode="oct")
-            self.p3_oct.set_image(self._display(self.det_o))
+            self._detect_oct(reset_view=True)
         elif self.p3_oct.img is None:
             self.p3_oct.set_image(self._display(self.det_o))
         if self.det_i is None:                       # detect immuno within the AOI
@@ -621,6 +683,42 @@ class App:
         self.status.config(text=f"OCT {len(self.det_o['points'])} poriën · immuno {len(self.det_i['points'])} "
                                 f"poriën in het overeenkomende gebied.")
 
+    def _oct_value(self, var, cast):
+        v = var.get().strip().lower()
+        if v in ("", "auto"):
+            return None
+        try:
+            return cast(float(v))
+        except ValueError:
+            raise ValueError(f"'{var.get()}' is geen getal of 'auto'")
+
+    def _detect_oct(self, reset_view=False):
+        try:
+            th, md = self._oct_value(self.oct_tophat, int), self._oct_value(self.oct_mindist, int)
+            thr = self._oct_value(self.oct_thr, float)
+        except ValueError as e:
+            messagebox.showerror("porepair", f"OCT-detectie: {e}.")
+            return
+        self.status.config(text="OCT-poriën detecteren (ridge-periode meten)…"); self.root.update()
+        prev = (self.det_o or {}).get("settings") or {}
+        ridge = ({"period_px": prev["ridge_period_px"], "n_tiles": prev["ridge_period_tiles"],
+                  "prominence": prev["ridge_period_prominence"]}
+                 if prev.get("ridge_period_px") else None)          # same image: skip the FFT
+        self.det_o = D.detect(self.oct_bgr, mode="oct", tophat=th, min_dist=md, thr=thr, ridge=ridge)
+        st = self.det_o["settings"]
+        rp = f"ridge-periode {st['ridge_period_px']:.0f} px → " if st.get("ridge_period_px") else ""
+        self.oct_info.config(text=f"{len(self.det_o['points'])} poriën · {rp}top-hat {st['tophat']}, "
+                                  f"min-afstand {st['min_dist']}, drempel {st['thr']:.0f}")
+        disp = self._display(self.det_o)
+        self.p3_oct.set_image(disp) if reset_view or self.p3_oct.img is None else self.p3_oct.update_image(disp)
+        if self.det_i is not None:
+            self.status.config(text=f"OCT {len(self.det_o['points'])} poriën · immuno "
+                                    f"{len(self.det_i['points'])} poriën in het overeenkomende gebied.")
+
+    def redetect_oct(self):
+        if self.oct_bgr is not None:
+            self._detect_oct(reset_view=False)
+
     def redetect_imm(self):
         self._detect_imm(reset_view=False)
 
@@ -658,12 +756,14 @@ class App:
                 panel.canvas.create_oval(px - 3, py - 3, px + 3, py + 3, outline="#0ff", width=2)
             if len(cpts) > 1:
                 panel.canvas.create_line(*[c for xy in cpts for c in xy], fill="#0ff", width=2)
-        if self.aoi_mask is not None:
-            cnts, _ = cv2.findContours(self.aoi_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        for mask, col in ((self.aoi_mask, "#f80"), (self.fair_mask, "#3af")):   # AOI orange, fair blue
+            if mask is None:
+                continue
+            cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
             for c in cnts:
                 pcs = [panel.img_to_canvas([int(p[0][0]), int(p[0][1])]) for p in c[::max(1, len(c) // 60)]]
                 if len(pcs) > 1:
-                    panel.canvas.create_line(*[v for xy in pcs for v in xy], fill="#f80", width=1, dash=(4, 3))
+                    panel.canvas.create_line(*[v for xy in pcs for v in xy], fill=col, width=1, dash=(4, 3))
 
     def finish_region_rect(self):
         r, self._rect = self._rect, None
@@ -727,6 +827,9 @@ class App:
             a, b = self.mm_var.get().lower().split("x"); oct_mm = (float(a), float(b))
         except Exception:
             messagebox.showerror("porepair", "OCT-grootte moet zijn als '10x10'."); return
+        rmode = self._radius_mode()
+        if rmode is None:
+            return
         out = filedialog.askdirectory(title="Kies map om resultaten op te slaan")
         if not out:
             return
@@ -759,7 +862,8 @@ class App:
         json.dump({"oct": os.path.abspath(self.oct_path), "imm": os.path.abspath(self.imm_path),
                    "imm_detect": self.imm_primary, "imm_region_n": len(reg["points"]),
                    "imm_tophat_n": len(top["points"]), "imm_rejected": reasons,
-                   "imm_region_mask": mask is not None, "imm_params": reg["params"]},
+                   "imm_region_mask": mask is not None, "imm_params": reg["params"],
+                   "oct_thr": self.det_o["thr"], "oct_settings": self.det_o.get("settings")},
                   open(os.path.join(out, "meta.json"), "w"), indent=2)
         pts_path = os.path.join(out, "points.json")
         json.dump({"oct_image": os.path.basename(self.oct_path),
@@ -772,25 +876,36 @@ class App:
         try:
             from . import imm_curator
             imm_curator.build(out, os.path.basename(self.imm_path))
+            imm_curator.build_annotator(out)
         except Exception:
             pass
         try:
             res = A.run(out, pts_path, oct_mm=oct_mm, transform_kind=self.tf_var.get(),
                         match_margin_k=k, refine_with_pores=self.refine_var.get(),
-                        match_method=self.match_method.get())
+                        match_method=self.match_method.get(), signal_frac=self._signal_frac() or A.SIGNAL_FRAC,
+                        radius_mode=rmode)
         except Exception as e:
             messagebox.showerror("porepair", f"Analyse mislukt:\n{e}"); raise
-        t = res["transform"]; fm = res["matching_fair_region"]; mo = res["interpore_distance_um"]["matched_oct"]
+        t = res["transform"]; fm = res["matching_fair_region"]; mo = (res.get("interpore_distance_fair_um") or {}).get("oct") or {"median": float("nan")}
+        mc = res.get("match_chance") or {}
+        chance = (f" — ≈{mc['excess_shared']:.0f} boven toeval, ≈{mc['expected_chance_shared']:.0f} toeval "
+                  f"(straal {res['match_radius_px']} px, {res['match_radius_selection']['mode']})"
+                  if mc.get("expected_chance_shared") is not None else "")
         msg = (f"Opgeslagen in:\n{out}\n\n"
-               f"Transform {t['kind']}: residu {t['residual_mean_px']:.1f} px (schaal {t['scale']:.2f}, "
+               f"Transform {t['kind']}: LOO-fout {t['loo_mean_px'] if t.get('loo_mean_px') is not None else 'n.v.t.'} px, "
+               f"fit-residu {t['residual_mean_px']:.1f} px (schaal {t['scale']:.2f}, "
                f"rot {t['rotation_deg']:.0f}°)\n"
-               f"1. Telling AOI: OCT {res['counts_fair_region']['oct']} · immuno {res['counts_fair_region']['imm']}\n"
-               f"2. Matching: gedeeld {fm['shared']}, alleen-OCT {fm['oct_only']}, alleen-immuno {fm['imm_only']}\n"
-               f"3. Interporie-afstand gematchte poriën (OCT): {mo['median']:.0f} µm (mediaan)\n\n"
+               f"1. Telling AOI: OCT {res['counts_full_roi']['oct']} · immuno {res['counts_full_roi']['imm']} · "
+               f"eerlijk gebied ({res['fair_region']['pct_of_aoi']}% van AOI): OCT {res['counts_fair_region']['oct']} "
+               f"· immuno {res['counts_fair_region']['imm']}\n"
+               f"2. Matching (eerlijk gebied): gedeeld {fm['shared']}, alleen-OCT {fm['oct_only']}, alleen-immuno {fm['imm_only']}"
+               f"{chance}\n"
+               f"3. Interporie-afstand (OCT, alle poriën eerlijk gebied): {mo['median']:.0f} µm (mediaan)\n\n"
                f"Rapport: report.html · interactieve viewer: overlay_viewer.html\n"
                f"(+ overlay_aoi.png, results.xlsx, protocol.docx, *_nn.csv, matched_pairs.csv)")
-        if t["residual_mean_px"] > 25:
-            msg += "\n\n⚠ Hoog residu — controleer de ankerpunten (meer/beter verspreid)."
+        if (res.get("registration_check") or {}).get("warning"):
+            msg += ("\n\nLet op: registratiefout (LOO) is vergelijkbaar met de poriënafstand — matches kunnen "
+                    "een buur-porie zijn. Voeg goed verspreide ankerpunten toe.")
         messagebox.showinfo("porepair — klaar", msg)
         rep = res.get("report_html")
         try:

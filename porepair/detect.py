@@ -6,6 +6,7 @@ Two modes:
         which drops the ruler, stray objects and background speckle.
 Threshold is adaptive by default (knee of the peak-count vs threshold curve).
 """
+import os
 import cv2
 import numpy as np
 from scipy import ndimage as ndi
@@ -37,9 +38,12 @@ def adaptive_threshold(th, valid, min_dist, n=16, flat_frac=0.30):
     drops = np.maximum(-np.diff(counts), 0.0)      # per-step decrease
     if drops.max() <= 0:
         return float(lo)
-    ref = drops[:2].max()                          # initial steepness
+    # skip leading flat steps: at low thresholds the count can be capped by min_dist (seen on
+    # upscaled images), which would make the "initial steepness" look tiny
+    s = next((i for i in range(len(drops)) if drops[i] >= 0.1 * drops.max()), 0)
+    ref = drops[s:s + 2].max()                     # initial steepness
     thr_drop = flat_frac * ref
-    idx = next((i for i in range(1, len(drops)) if drops[i] < thr_drop), int(np.argmin(drops)))
+    idx = next((i for i in range(s + 1, len(drops)) if drops[i] < thr_drop), int(np.argmin(drops)))
     return float(ts[idx])
 
 
@@ -66,13 +70,119 @@ def _valid_print(chan, blur_sigma=25, pct=85, close=41, erode=6):
     return cv2.erode(v, np.ones((erode, erode), np.uint8))
 
 
-def detect(image_bgr, mode="oct", channel="red", tophat=9, min_dist=14, thr=None):
+def estimate_ridge_period(gray, valid, tile=256, pad=4, min_valid=0.9, min_period=6.0):
+    """Ridge period (px) from the averaged power spectrum of windowed tiles inside `valid`.
+
+    Tiles (half-overlapping, >= `min_valid` inside the mask) are Hann-windowed, zero-padded
+    `pad`x for a finer frequency grid and their power spectra summed. The radial profile is
+    multiplied by the frequency (undoes the ~1/f fall-off of natural images) and the strongest
+    peak between `min_period` and tile/3 px is the ridge period. Returns a dict (period_px,
+    n_tiles, prominence = peak / median of the search band) or None when no tile fits."""
+    g = enhance(gray).astype(np.float32)
+    H, W = g.shape
+    t = int(min(tile, H, W))
+    if t < 64:
+        return None
+    win = np.outer(np.hanning(t), np.hanning(t)).astype(np.float32)
+    N = t * pad
+    acc = np.zeros((N, N), np.float64)
+    n = 0
+    step = t // 2
+    for y in range(0, H - t + 1, step):
+        for x in range(0, W - t + 1, step):
+            if valid[y:y + t, x:x + t].mean() < min_valid:
+                continue
+            a = g[y:y + t, x:x + t]
+            acc += np.abs(np.fft.fft2((a - a.mean()) * win, s=(N, N))) ** 2
+            n += 1
+    if n == 0:
+        return None if min_valid <= 0.5 else estimate_ridge_period(gray, valid, tile, pad, 0.5, min_period)
+    f = np.hypot(np.fft.fftfreq(N)[:, None], np.fft.fftfreq(N)[None, :])   # cycles / px
+    k = np.round(f * N).astype(int)
+    rad = np.bincount(k.ravel(), acc.ravel()) / np.maximum(np.bincount(k.ravel()), 1)
+    kk = np.arange(len(rad))
+    band = (kk >= N / (t / 3.0)) & (kk <= N / min_period)
+    score = rad * kk
+    i = int(kk[band][np.argmax(score[band])])
+    if i <= kk[band][0] + 1 and 2 * t <= min(H, W):            # peak at the long-period edge:
+        bigger = estimate_ridge_period(gray, valid, 2 * t, pad, min_valid, min_period)
+        if bigger:                                             # ridges wider than tile/3
+            return bigger
+    if 0 < i < len(score) - 1:                                  # parabolic sub-bin refinement
+        y0, y1, y2 = np.log(score[i - 1:i + 2])
+        den = y0 - 2 * y1 + y2
+        i = i + (0.5 * (y0 - y2) / den if den < 0 else 0.0)
+    return {"period_px": round(float(N / i), 2), "n_tiles": n,
+            "prominence": round(float(score[int(round(i))] / np.median(score[band])), 2)}
+
+
+# OCT detection settings as fractions of the ridge period, calibrated on the first dataset
+# (2lindex, period ~59 px -> top-hat 9, min-dist 14 px, the values that were fixed before)
+OCT_TOPHAT_FRAC = 0.15
+OCT_MINDIST_FRAC = 0.24
+OCT_FIXED = {"tophat": 9, "min_dist": 14}
+
+
+def oct_settings(gray, valid=None, tophat=None, min_dist=None, ridge=None):
+    """Top-hat radius and peak min-distance for OCT detection: derived from the ridge period
+    unless given explicitly (explicit values win; fixed 9 / 14 px if no period is found).
+    `ridge` = a previous `estimate_ridge_period` result for this image (skips the FFT)."""
+    valid = _valid_oct(gray) if valid is None else valid
+    rp = None
+    if tophat is None or min_dist is None:
+        rp = ridge if ridge is not None else estimate_ridge_period(gray, valid)
+    period = rp["period_px"] if rp else None
+    out = {"ridge_period_px": period, "ridge_period_tiles": rp["n_tiles"] if rp else 0,
+           "ridge_period_prominence": rp["prominence"] if rp else None}
+    for key, frac, given in (("tophat", OCT_TOPHAT_FRAC, tophat), ("min_dist", OCT_MINDIST_FRAC, min_dist)):
+        if given is not None:
+            out[key], out[key + "_source"] = int(given), "manual"
+        elif period:
+            out[key], out[key + "_source"] = max(2, int(round(frac * period))), "ridge period"
+        else:
+            out[key], out[key + "_source"] = OCT_FIXED[key], "fixed (no ridge period found)"
+    out["from_ridge_period"] = "ridge period" in (out["tophat_source"], out["min_dist_source"])
+    return out
+
+
+def points_in_mask(mask, xy):
+    """True where point [x, y] (px) falls on a nonzero pixel of `mask`; points outside the
+    image are outside the mask (not clipped onto the border pixel)."""
+    xy = np.asarray(xy, float).reshape(-1, 2)
+    h, w = mask.shape[:2]
+    x, y = np.floor(xy[:, 0]).astype(int), np.floor(xy[:, 1]).astype(int)
+    inside = (x >= 0) & (x < w) & (y >= 0) & (y < h)
+    out = np.zeros(len(xy), bool)
+    out[inside] = mask[y[inside], x[inside]] > 0
+    return out
+
+
+def load_mask(path, shape):
+    """Binary mask (uint8 0/1) from an image file, resized (nearest) to `shape`; None if absent."""
+    m = cv2.imread(path, cv2.IMREAD_GRAYSCALE) if os.path.exists(path) else None
+    if m is None:
+        return None
+    if m.shape != tuple(shape[:2]):
+        m = cv2.resize(m, (shape[1], shape[0]), interpolation=cv2.INTER_NEAREST)
+    return (m > 0).astype(np.uint8)
+
+
+def detect(image_bgr, mode="oct", channel="red", tophat=9, min_dist=14, thr=None, ridge=None):
+    """Top-hat + local-maxima pore detection. For mode="oct", tophat/min_dist=None derive them
+    from the ridge period (see `oct_settings`; `ridge` reuses a measured period). The result
+    carries `settings`."""
+    settings = None
     if mode == "oct":
         gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY) if image_bgr.ndim == 3 else image_bgr
         valid = _valid_oct(gray)
+        if tophat is None or min_dist is None:
+            settings = oct_settings(gray, valid, tophat, min_dist, ridge=ridge)
+            tophat, min_dist = settings["tophat"], settings["min_dist"]
     elif mode == "imm":
         gray = image_bgr[:, :, CHANNELS[channel]] if image_bgr.ndim == 3 else image_bgr
         valid = _valid_print(gray)
+        tophat = 11 if tophat is None else tophat
+        min_dist = 14 if min_dist is None else min_dist
     else:
         raise ValueError(f"unknown mode {mode}")
 
@@ -87,7 +197,12 @@ def detect(image_bgr, mode="oct", channel="red", tophat=9, min_dist=14, thr=None
     counts = np.bincount(lab_a.ravel())
     areas = np.array([counts[lab_a[int(y), int(x)]] if lab_a[int(y), int(x)] > 0 else 0.0
                       for (y, x) in pts], float)
-    return dict(points=pts, valid=valid, gray=gray, tophat=th, thr=float(thr), area=areas)
+    if settings is None:
+        settings = {"tophat": int(tophat), "tophat_source": "manual",
+                    "min_dist": int(min_dist), "min_dist_source": "manual"}
+    settings["thr"] = round(float(thr), 2)
+    return dict(points=pts, valid=valid, gray=gray, tophat=th, thr=float(thr), area=areas,
+                settings=settings)
 
 
 def draw(gray, pts, color=(0, 0, 255), r=6):
@@ -298,3 +413,37 @@ def draw_rejections(det):
         cv2.circle(vis, (int(round(r["x"])), int(round(r["y"]))), 5,
                    _REASON_COLOR.get(r["reason"], (0, 0, 255)), 1, cv2.LINE_AA)
     return vis
+
+
+SIGNAL_BLUR_SIGMA = 15.0        # px; immuno_signal_mask blur (about half a ridge period)
+
+
+def immuno_signal_mask(image_bgr, aoi, channel="red", signal_frac=0.25, blur_sigma=SIGNAL_BLUR_SIGMA,
+                       min_frac=0.01, close=31):
+    """Stage 2 — where the immuno image actually has print signal, computed INSIDE the AOI.
+
+    The red channel is blurred (sigma ~ half a ridge period, so ridges and furrows merge into
+    a local labelling level). The threshold sits between the background level (5th percentile
+    of the whole blurred image, i.e. off-print) and the print level (95th percentile inside the
+    AOI): bg + signal_frac x (print - bg). This adapts to exposure and, unlike a percentile
+    inside the AOI, keeps the whole AOI when all of it has signal. Components smaller than
+    `min_frac` of the AOI are dropped and holes are filled (dark furrows/cores are print too).
+    Returns a uint8 mask, 1 = AOI pixel with immuno signal ("fair region")."""
+    aoi = (np.asarray(aoi) > 0)
+    if not aoi.any():
+        return np.zeros(aoi.shape, np.uint8)
+    gray = image_bgr[:, :, CHANNELS[channel]] if image_bgr.ndim == 3 else image_bgr
+    blur = cv2.GaussianBlur(gray.astype(np.float32), (0, 0), float(blur_sigma))
+    bg = float(np.percentile(blur, 5))
+    hi = float(np.percentile(blur[aoi], 95))
+    if hi - bg < 2.0:                                  # no print contrast inside the AOI
+        return np.zeros(aoi.shape, np.uint8)
+    m = ((blur > bg + signal_frac * (hi - bg)) & aoi).astype(np.uint8)
+    if close:
+        m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (close, close)))
+    n, lab, st, _ = cv2.connectedComponentsWithStats(m)
+    keep = np.zeros(n, bool)
+    keep[1:] = st[1:, cv2.CC_STAT_AREA] >= min_frac * aoi.sum()
+    m = keep[lab].astype(np.uint8)
+    m = ndi.binary_fill_holes(m).astype(np.uint8)
+    return (m & aoi).astype(np.uint8)

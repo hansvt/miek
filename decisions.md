@@ -1,5 +1,39 @@
 # Decisions (newest first)
 
+## 2026-12-18 — OCT-detectie schaalt mee met de ridge-periode
+**Besluit:** OCT top-hat en minimale porie-afstand worden standaard afgeleid van de gemeten
+ridge-periode (0,15 / 0,24 × periode) i.p.v. vast 9 / 14 px; handmatige waarden gaan voor.
+**Waarom:** de vaste waarden horen bij één beeldschaal. Hetzelfde OCT-beeld 0,5–2× geschaald gaf
+met vaste waarden 371–914 poriën, met afgeleide waarden 547–609. De fracties zijn gekalibreerd op
+2lindex (periode 60 px → precies de oude 9 / 14 px), dus out5 verandert niet. Bij een nieuwe
+dataset: controleer de getoonde ridge-periode (≈ 0,4–0,6 mm is plausibel voor een vingertop).
+
+## 2026-12-18 — Match-straal = meeste gedeelde poriën boven toeval
+**Besluit:** de match-straal wordt standaard **automatisch** gekozen (`--match-radius auto`): matching
+plus toevalsbaseline (OCT 3× de poriënafstand verschoven, 8 richtingen) voor stralen 0,10–1,00× de
+immuno-poriënafstand; de straal met het grootste aantal gedeelde poriën **boven toeval** wint. Het
+rapport toont die curve en noemt "boven toeval" naast het ruwe aantal gedeelde poriën.
+**Waarom:** met de oude straal (0,45×NN + halo-marge = 15,2 px op out5) was ≈178 van de 213 gedeelde
+poriën toeval (41 % van verschoven OCT-poriën matchte nog, tegen 48 % echt). Het maximum boven toeval
+(≈89) ligt bij 8,5 px, net boven de registratiefout (LOO 6,4 px gem.). De vaste formule blijft
+beschikbaar (`--match-radius fixed`), net als een vaste waarde in px.
+
+## 2026-12-18 — Correctheid van de analyse (PLAN.md)
+Na een code-review t.o.v. run `out5` (zie `PLAN.md` voor de baseline en de stages):
+1. **Eerlijk gebied = AOI ∩ immuno-signaal.** Sinds de wizard (AOI = alleen OCT-footprint) viel
+   het eerlijke gebied samen met de volledige ROI (dekking 100 %). Het signaalmasker wordt
+   voortaan **binnen** de AOI bepaald; beide gebieden worden naast elkaar gerapporteerd.
+2. **Kop-interporie-afstand = echte poriënafstand:** nearest-neighbour over **alle** poriën per
+   methode in het eerlijke gebied (OCT = beste schatting), plus de positie-overeenkomst van
+   gematchte paren. NN binnen de gematchte subset is naar boven vertekend (subset is ijler:
+   379 vs 303 µm) en blijft alleen als context.
+3. **Transform kiezen op leave-one-out-fout.** Fit-residu onderschat de registratiefout
+   (affien 4,1 px fit vs 9,5 px LOO, max 23,8; similarity 6,4 px LOO) — met weinig punten
+   overfit affien. Default wordt `auto` (laagste LOO), handmatig te overschrijven.
+4. **Grondwaarheid via kleine annotatie** (1–2 patches met de curator) om de immuno-detectie
+   te scoren (precision/recall); de telling hangt nu vooral af van tuning (defaults 2 718 vs
+   getuned 234).
+
 ## 2026-07-24 — App herbouwd als 3-staps wizard: overlay vóór poriën-detectie
 **Besluit:** `porepair/app.py` is herstructureerd van "open beelden → detecteer meteen → klik
 punten → analyseer" naar een expliciete **3-staps wizard**:

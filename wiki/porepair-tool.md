@@ -8,8 +8,9 @@ willekeurige OCT+immuno-beeldparen. Volledige handleiding: `porepair/README.md`.
 extra installatie). Drie stappen, met een stepper bovenin:
 1. **Beelden** — alleen selecteren, geen detectie.
 2. **Overlay** — ankerpunten klikken → transform fitten → preview van het **overeenkomende
-   gebied (AOI)** vóórdat er iets gedetecteerd wordt (`analyze.compute_aoi()`, gedeeld met de
-   analysestap zodat preview = werkelijkheid).
+   gebied (AOI)** en het **eerlijke gebied** (AOI ∩ immuno-signaal, blauw) vóórdat er iets
+   gedetecteerd wordt (`analyze.compute_regions()`, gedeeld met de analysestap zodat preview =
+   werkelijkheid).
 3. **Poriën** — detectie (incl. immuno-enhancement, [[pore-detection]]) draait **binnen die AOI**;
    tunen + optionele extra rechthoek/polygoon-beperking; dan "Analyse + opslaan".
 
@@ -26,16 +27,26 @@ python -m porepair analyze --out out --points points.json --oct-mm 10x10
   controlebeelden én `point_picker.html` ([[landmark-picker]]). Drempel adaptief (knik van de
   count-curve), overschrijfbaar met `--oct-thr/--imm-thr`.
 - **pick** — (her)genereert alleen de picker (handig na parametertweaks).
-- **analyze** — fit transform ([[registration]], `--transform affine|similarity|tps`) en draait
+- **analyze** — fit transform ([[registration]], `--transform auto|similarity|affine|tps`, default auto) en draait
   de analyse ([[analysis-metrics]]); schrijft `RESULTS.md`, `results.json`, `analysis.png`,
   `overlay.png`, `matched_pairs.csv`.
+- **annotate / score / sweep** — kwaliteit van de immuno-detectie: `imm_annotate.html` voor een
+  blinde handmatige annotatie in patches (`gt_points.json`), `score` = precisie/recall/F1 per patch
+  (Hungarian één-op-één, tolerantie ½ poriediameter; detecties net buiten de patch mogen matchen,
+  vals-positief telt alleen binnen de patch), `sweep` = detectie opnieuw over drempel × poriediameter
+  (op de bounding box van het detectiegebied, identiek aan de volle run maar ~4× sneller).
 
 ## Modules
-- `detect.py` — top-hat + lokale maxima + adaptieve drempel; OCT- vs afdruk-mask.
+- `detect.py` — top-hat + lokale maxima + adaptieve drempel; OCT- vs afdruk-mask. OCT top-hat en
+  minimale porie-afstand schalen mee met de gemeten ridge-periode (`estimate_ridge_period`,
+  `oct_settings`: 0,15 / 0,24 × periode, gekalibreerd op 2lindex waar dat 9 / 14 px geeft).
 - `orient.py` — oriëntatieveld ([[ridge-orientation-and-singular-points]]).
-- `transform.py` — `Transform`-klasse (affine/similarity/tps), forward + inverse.
+- `transform.py` — `Transform`-klasse (affine/similarity/tps), forward + inverse;
+  `loo_errors` / `select_transform` (leave-one-out-fout, auto-keuze).
 - `analyze.py` — telling, mutual-NN matching, interporie-afstand in µm, visualisatie, rapport.
 - `picker.py` — bouwt de zelfstandige HTML-picker (beelden ingebed).
+- `imm_curator.py` — HTML-curator en annotatiepagina (gedeelde viewer-code).
+- `detscore.py` — `score` en `sweep` (detectiekwaliteit, Stage 5).
 - `cli.py` / `__main__.py` — de CLI.
 
 ## Getest

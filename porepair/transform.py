@@ -75,3 +75,74 @@ class Transform:
         sx = np.linalg.norm(A[:, 0]); sy = np.linalg.norm(A[:, 1])
         info["axis_angle_deg"] = float(np.rad2deg(np.arccos(np.clip((A[:, 0] @ A[:, 1]) / (sx * sy), -1, 1))))
         return info
+
+
+# --------------------------------------------------------------------------- model choice
+KINDS = ("similarity", "affine", "tps")          # simplest first (also the tie-break order)
+MIN_POINTS = {"similarity": 2, "affine": 3, "tps": 3}
+AUTO_TOL_PX = 0.5    # within this of the lowest LOO mean, the simpler model wins
+
+
+def loo_errors(kind, O, I):
+    """Leave-one-out anchor error (px, immuno frame): refit without each anchor and measure
+    the error at the left-out anchor. Unlike the fit residual this shows how well the
+    transform predicts points it was not fitted on (TPS always has fit residual 0).
+    Returns None when there are too few anchors (needs MIN_POINTS + 1) or a fit fails."""
+    O = np.asarray(O, float); I = np.asarray(I, float)
+    if len(O) < MIN_POINTS[kind] + 1:
+        return None
+    errs = []
+    for k in range(len(O)):
+        keep = np.arange(len(O)) != k
+        try:
+            t = Transform(kind, O[keep], I[keep])
+            errs.append(float(np.linalg.norm(t.apply(O[k:k + 1])[0] - I[k])))
+        except Exception:
+            return None
+    return errs
+
+
+def compare_transforms(O, I):
+    """Fit residual and LOO error for every transform kind, simplest first."""
+    rows = []
+    for kind in KINDS:
+        row = {"kind": kind, "fit_mean_px": None, "fit_max_px": None,
+               "loo_mean_px": None, "loo_max_px": None}
+        if len(O) >= MIN_POINTS[kind]:
+            try:
+                d = Transform(kind, O, I).residuals()
+                row["fit_mean_px"], row["fit_max_px"] = round(float(d.mean()), 2), round(float(d.max()), 2)
+            except Exception:
+                pass
+        e = loo_errors(kind, O, I)
+        if e:
+            row["loo_mean_px"], row["loo_max_px"] = round(float(np.mean(e)), 2), round(float(np.max(e)), 2)
+        rows.append(row)
+    return rows
+
+
+def select_transform(kind, O, I):
+    """Fit the transform used for the analysis. kind='auto' picks the lowest LOO mean error;
+    a simpler model within AUTO_TOL_PX of that wins (similarity < affine < tps), because the
+    extra freedom of affine/TPS is then not supported by the anchors. With too few anchors
+    for any LOO, auto falls back to affine (similarity below 3 anchors).
+    Returns (Transform, info) where info holds the comparison table and the choice."""
+    O = np.asarray(O, float); I = np.asarray(I, float)
+    rows = compare_transforms(O, I)
+    if kind == "auto":
+        cand = [r for r in rows if r["loo_mean_px"] is not None]
+        if cand:
+            best = min(r["loo_mean_px"] for r in cand)
+            chosen = next(r["kind"] for r in cand if r["loo_mean_px"] <= best + AUTO_TOL_PX)
+        else:
+            chosen = "affine" if len(O) >= MIN_POINTS["affine"] else "similarity"
+    elif kind in KINDS:
+        chosen = kind
+    else:
+        raise ValueError(f"unknown transform kind {kind}")
+    for r in rows:
+        r["chosen"] = r["kind"] == chosen
+    row = next(r for r in rows if r["chosen"])
+    info = {"selection": "auto" if kind == "auto" else "manual", "comparison": rows,
+            "loo_mean_px": row["loo_mean_px"], "loo_max_px": row["loo_max_px"]}
+    return Transform(chosen, O, I), info
