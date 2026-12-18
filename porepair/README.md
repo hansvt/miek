@@ -31,8 +31,9 @@ python -m porepair analyze --out out --points points.json --oct-mm 10x10
 ## Belangrijkste opties
 `detect`: `--imm-channel red|green|blue` · `--oct-tophat 9` · `--imm-tophat 11`
 · `--min-dist 14` · `--oct-thr / --imm-thr` (vaste drempel i.p.v. adaptief).
-`analyze`: `--oct-mm 10x10` (fysieke OCT-grootte, voor µm) · `--transform affine|similarity|tps`
-· `--match-frac 0.45` (matchstraal als fractie van de poriën-afstand).
+`analyze`: `--oct-mm 10x10` (fysieke OCT-grootte, voor µm) · `--transform auto|similarity|affine|tps` (default auto = laagste leave-one-out-fout)
+· `--match-radius auto|fixed|<px>` (default auto = meeste gedeelde poriën boven toeval)
+· `--match-frac 0.45` (alleen bij `fixed`: matchstraal als fractie van de poriën-afstand).
 
 ## Uitvoer (in `--out`)
 - **`report.html`** — net, zelfstandig rapport (drie doelstellingen, figuren + tabellen ingebed);

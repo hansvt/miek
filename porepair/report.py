@@ -54,7 +54,7 @@ def _fig_counts(out_dir, r):
     x = np.arange(2)
     ax.bar(x - 0.2, [full["oct"], fair["oct"]], 0.38, label="OCT", color=OCT_C)
     ax.bar(x + 0.2, [full["imm"], fair["imm"]], 0.38, label="immunolabel", color=IMM_C)
-    ax.set_xticks(x); ax.set_xticklabels(["volledige ROI", "eerlijk gebied\n(ROI ∩ afdruk)"])
+    ax.set_xticks(x); ax.set_xticklabels(["AOI", "eerlijk gebied\n(AOI ∩ immuno-signaal)"])
     ax.set_ylabel("aantal poriën"); ax.legend(frameon=False)
     for i, v in enumerate([full["oct"], fair["oct"]]):
         ax.text(i - 0.2, v + 3, str(v), ha="center", fontsize=9)
@@ -78,25 +78,27 @@ def _fig_match(out_dir, r):
 
 
 def _fig_ipd(out_dir, r, csv_path):
-    """histogram of inter-pore distances of matched pores (from csv we have pair dist;
-    for spacing we use the summary stats + reconstruct from results if present)."""
+    """Inter-pore distance summary bars (median ± sd): fair-region sets + matched context."""
     fig, path = _fig(os.path.join(out_dir, "fig_ipd.png"), 6.2, 3.2)
     ax = fig.add_subplot(111)
     ipd = r["interpore_distance_um"]
-    # draw as summary bars with error (median +/- IQR-ish via sd) for the four sets
-    sets = [("gematcht OCT", ipd["matched_oct"], SH_C),
-            ("gematcht immuno", ipd["matched_imm"], IMM_C),
-            ("alle OCT", ipd["all_oct"], OCT_C)]
+    fip = r.get("interpore_distance_fair_um") or {}
+    # summary bars (median +/- sd): headline sets first, matched subset as (biased) context
+    sets = [("OCT, eerlijk gebied", fip.get("oct"), OCT_C),
+            ("immuno, eerlijk gebied", fip.get("imm"), IMM_C),
+            ("gematcht OCT (context)", ipd.get("matched_oct"), "#bbbbbb")]
     names = [s[0] for s in sets if s[1]]
     meds = [s[1]["median"] for s in sets if s[1]]
     sds = [s[1]["sd"] for s in sets if s[1]]
     cols = [s[2] for s in sets if s[1]]
     y = np.arange(len(names))
     ax.barh(y, meds, xerr=sds, color=cols, capsize=4, height=0.6)
+    ax.invert_yaxis()
     ax.set_yticks(y); ax.set_yticklabels(names)
     ax.set_xlabel("interporie-afstand (µm, mediaan ± sd)")
-    for i, v in enumerate(meds):
-        ax.text(v + 6, i, f"{v:.0f}", va="center", fontsize=9)
+    for i, (v, sd) in enumerate(zip(meds, sds)):
+        ax.text(v + sd + 8, i, f"{v:.0f}", va="center", fontsize=9)
+    ax.set_xlim(0, max(m + sd for m, sd in zip(meds, sds)) * 1.15 if meds else 1)
     ax.spines[["top", "right"]].set_visible(False)
     _finish(fig, path); return path
 
@@ -116,22 +118,134 @@ _CSS = """
  img{max-width:100%;border:1px solid #ddd;border-radius:6px}
  .fig{margin:10px 0} .cap{font-size:12px;color:#666;margin-top:3px}
  .note{background:#fff7e6;border:1px solid #ffe1a8;border-radius:8px;padding:10px 12px;font-size:13px}
+ .warn{background:#fdecea;border:1px solid #f5c2c0;border-radius:8px;padding:10px 12px;font-size:13px;margin:8px 0}
+ tr.chosen td{font-weight:700;background:#eef6ff}
  .cols{display:flex;gap:14px;flex-wrap:wrap} .cols>div{flex:1;min-width:280px}
  footer{color:#888;font-size:12px;margin-top:30px;border-top:1px solid #eee;padding-top:8px}
  @media print{body{margin:0} h2{page-break-after:avoid} .fig,table{page-break-inside:avoid}}
 """
 
 
+_KIND_NL = {"similarity": "similarity (schaal+rotatie)", "affine": "affien", "tps": "thin-plate spline"}
+
+
+def _px(v, nd=1):
+    return "—" if v is None else f"{v:.{nd}f}"
+
+
+def _registration_parts(r):
+    """KPI, table rows, transform comparison, note and warning for the registration section.
+    The headline error is the leave-one-out (LOO) error: the error at an anchor that was left
+    out of the fit. The fit residual underestimates it (TPS always fits the anchors exactly)."""
+    t = r["transform"]
+    um = t.get("imm_um_per_px")
+    loo, loo_max = t.get("loo_mean_px"), t.get("loo_max_px")
+    if loo is not None:
+        kpi = (f'<div class="kpi"><div class="n">{loo:.1f} px</div><div class="l">registratiefout '
+               f'(leave-one-out, gem.{f" ≈ {loo * um:.0f} µm" if um else ""})</div></div>')
+    else:
+        kpi = (f'<div class="kpi"><div class="n">{t["residual_mean_px"]:.1f} px</div><div class="l">'
+               f'fit-residu (te weinig punten voor leave-one-out)</div></div>')
+    sel = "automatisch gekozen (laagste leave-one-out-fout)" if t.get("selection") == "auto" else "handmatig gekozen"
+    rows = (f"<tr><td class='l'>Fout op weggelaten ankerpunt (LOO)</td><td>{_px(loo)} px gem. "
+            f"(max {_px(loo_max)}){f' ≈ {loo * um:.0f} µm' if (loo is not None and um) else ''}</td></tr>"
+            f"<tr><td class='l'>Fit-residu ankerpunten</td><td>{t['residual_mean_px']:.1f} px gem. "
+            f"(max {t['residual_max_px']:.1f})</td></tr>")
+    comp = t.get("comparison") or []
+    comp_html = ""
+    if comp:
+        body = "".join(
+            f"<tr class='{'chosen' if c.get('chosen') else ''}'><td class='l'>{_KIND_NL.get(c['kind'], c['kind'])}"
+            f"{' ✓' if c.get('chosen') else ''}</td><td>{_px(c['fit_mean_px'])}</td>"
+            f"<td>{_px(c['loo_mean_px'])}</td><td>{_px(c['loo_max_px'])}</td></tr>" for c in comp)
+        comp_html = (f"<table><tr><th class='l'>Transform ({sel})</th><th>fit-residu gem. (px)</th>"
+                     f"<th>LOO gem. (px)</th><th>LOO max (px)</th></tr>{body}</table>")
+    note = ("De registratie steunt op handmatige ankerpunten. De <b>leave-one-out-fout</b> (LOO) is de "
+            "kwaliteitsmaat: per ankerpunt wordt de transform zonder dat punt gefit en gemeten hoe ver "
+            "het voorspelde punt van het aangeklikte punt ligt. Het fit-residu onderschat de fout, vooral "
+            "met weinig punten of een flexibele transform (TPS heeft altijd residu 0).")
+    if um:
+        note += f" Eén immuno-pixel ≈ {um:.1f} µm."
+    rc = r.get("registration_check") or {}
+    warn = ""
+    if rc.get("warning"):
+        warn = (f'<div class="warn"><b>⚠ Registratiefout vergelijkbaar met de poriënafstand.</b> '
+                f'De grootste leave-one-out-fout ({_px(rc.get("loo_max_px"))} px) is meer dan '
+                f'{rc["limit_frac"]:.0%} van de immuno-poriënafstand ({_px(rc.get("imm_pore_spacing_px"))} px). '
+                f'Een porie kan dan met zijn buur gematcht worden. Voeg goed verspreide ankerpunten toe.</div>')
+    return kpi, rows, comp_html, note, warn
+
+
+def _chance_text(r):
+    """Real vs chance matching: how many shared pores would be expected by coincidence."""
+    mc = r.get("match_chance") or {}
+    if mc.get("chance_frac") is None:
+        return ""
+    sh = r["matching_fair_region"]["shared"]
+    exp, exc = mc["expected_chance_shared"], mc["excess_shared"]
+    reg = ""
+    if mc.get("registration_loo_mean_px") is not None:
+        reg = (f" Ter vergelijking: de match-straal is {mc['radius_px']} px, de registratiefout "
+               f"(leave-one-out) {mc['registration_loo_mean_px']:.1f} px gem., max "
+               f"{mc['registration_loo_max_px']:.1f} px.")
+    body = (f"<b>Toevalsbaseline.</b> Poriën liggen in een bijna-regelmatig patroon, dus een "
+            f"verkeerde maar nabije porie kan binnen de match-straal vallen. Daarom zijn de OCT-poriën "
+            f"verschoven over {mc['shift_px']} px (≈{mc.get('shift_x_spacing', 3):g}× de poriënafstand) in "
+            f"{mc['n_shifts']} richtingen en opnieuw gematcht. Dan matcht nog "
+            f"<b>{100 * mc['chance_frac']:.0f}%</b> van de OCT-poriën, tegen "
+            f"<b>{100 * mc['real_frac']:.0f}%</b> bij de echte uitlijning. Van de {sh} gedeelde poriën "
+            f"zijn er dus ≈{exp:.0f} door toeval te verwachten; ≈<b>{exc:.0f}</b> liggen erboven.{reg}")
+    cls = "warn" if exp > 0.5 * max(sh, 1) else "note"
+    return f'<div class="{cls}" style="margin-top:8px">{body}</div>'
+
+
+def _radius_text(r):
+    """How the match radius was set (auto = most shared pores above chance)."""
+    rs = r.get("match_radius_selection") or {}
+    d = r["match_radius_detail"]
+    fixed = (f"{d['base_frac_x_NN']} px [{d['match_frac']}× poriënafstand] + {d['margin_k_x_region']} px "
+             f"halo-marge [{d['margin_k']}× regio-straal {d['median_region_radius_px']} px]")
+    if rs.get("mode") == "auto":
+        return (f"De straal (<b>{r['match_radius_px']} px</b> = {rs.get('chosen_x_spacing')}× de "
+                f"immuno-poriënafstand) is <b>automatisch gekozen</b>: de straal met de meeste gedeelde "
+                f"poriën <b>boven toeval</b> (zie de curve). De vaste formule ({fixed}) zou "
+                f"{rs.get('fixed_formula_px')} px geven.")
+    if rs.get("mode") == "manual":
+        return f"De straal is handmatig op <b>{r['match_radius_px']} px</b> gezet."
+    return f"De straal is <b>{r['match_radius_px']} px</b> = {fixed}."
+
+
+def _fig_radius(out_dir, r):
+    """Shared, expected-by-chance and above-chance pores versus match radius (auto mode)."""
+    c = (r.get("match_radius_selection") or {}).get("candidates") or []
+    if not c:
+        return None
+    fig, path = _fig(os.path.join(out_dir, "fig_radius.png"), 6.2, 3.2)
+    ax = fig.add_subplot(111)
+    x = [k["radius_px"] for k in c]
+    ax.plot(x, [k["shared"] for k in c], color=SH_C, label="gedeeld")
+    ax.plot(x, [k["expected_chance_shared"] for k in c], color="#888", ls="--", label="verwacht door toeval")
+    ax.plot(x, [k["excess_shared"] for k in c], color="#0a3d62", lw=2.2, label="boven toeval")
+    ax.axvline(r["match_radius_px"], color="#0a3d62", lw=1, ls=":")
+    ax.text(r["match_radius_px"], ax.get_ylim()[1] * 0.97, f" gekozen {r['match_radius_px']} px",
+            va="top", fontsize=8, color="#0a3d62")
+    loo = (r.get("transform") or {}).get("loo_mean_px")
+    if loo is not None:
+        ax.axvspan(0, loo, color="#e0218a", alpha=0.08, lw=0)
+        ax.text(loo / 2, ax.get_ylim()[1] * 0.97, "registratie-\nfout (LOO)", ha="center", va="top", fontsize=7, color="#a01060")
+    ax.set_xlabel("match-straal (immuno px)"); ax.set_ylabel("poriën (eerlijk gebied)")
+    ax.set_xlim(0, max(x)); ax.legend(fontsize=8, frameon=False, loc="center right")
+    ax.spines[["top", "right"]].set_visible(False)
+    _finish(fig, path); return path
+
+
 def _match_method_text(r):
     if r.get("match_method") == "matlab":
         return ("Poriën worden gematcht met de <b>MATLAB-methode</b> (OCT_FM): genormaliseerde "
                 "<b>positie + oppervlakte</b> gecombineerd, bidirectionele nearest-neighbour met "
-                "gecombineerde-afstand drempel.")
-    d = r["match_radius_detail"]
-    return (f"Poriën worden gematcht met <b>mutual nearest-neighbour</b> (straal "
-            f"<b>{r['match_radius_px']} px</b> = {d['base_frac_x_NN']} basis [{d['match_frac']}×NN] "
-            f"+ {d['margin_k_x_region']} marge [{d['margin_k']}× regio-straal "
-            f"{d['median_region_radius_px']} px], voor immuno's halo-signaal).")
+                f"gecombineerde-afstand drempel {r.get('match_thresh')}, plus een <b>positie-poort</b>: "
+                f"paren verder uit elkaar dan de match-straal worden nooit gematcht. " + _radius_text(r))
+    return "Poriën worden gematcht met <b>mutual nearest-neighbour</b>. " + _radius_text(r)
 
 
 def _imm_detection_section(out_dir, r, img):
@@ -176,6 +290,14 @@ def _wi5_section(out_dir, r, img):
 {fig}"""
 
 
+def _ipd_row(label, d, bold=False):
+    if not d:
+        return f"<tr><td class='l'>{label}</td><td colspan='4'>n.v.t.</td></tr>"
+    b0, b1 = ("<b>", "</b>") if bold else ("", "")
+    return (f"<tr><td class='l'>{label}</td><td>{b0}{d['median']:.0f}{b1}</td><td>{d['mean']:.0f}</td>"
+            f"<td>{d['sd']:.0f}</td><td>{d['n']}</td></tr>")
+
+
 def _stat(d, unit="µm"):
     if not d:
         return "n.v.t."
@@ -186,6 +308,7 @@ def build(out_dir, r, date_str=""):
     csv_path = os.path.join(out_dir, "matched_pairs.csv")
     f_counts = _fig_counts(out_dir, r)
     f_match = _fig_match(out_dir, r)
+    f_radius = _fig_radius(out_dir, r)
     f_ipd = _fig_ipd(out_dir, r, csv_path)
 
     oct_name = os.path.basename(r["images"]["oct"])
@@ -196,13 +319,22 @@ def build(out_dir, r, date_str=""):
     ipd = r["interpore_distance_um"]
     cal = r["calibration_um_per_px"]
     sens = r["match_radius_sensitivity"]
+    fip = r.get("interpore_distance_fair_um") or {}
+    reg_kpi, reg_rows, reg_comp, reg_note, reg_warn = _registration_parts(r)
+    fr = r.get("fair_region") or {"mm2": float("nan"), "pct_of_aoi": r["roi_covered_by_print_pct"]}
+    dfr = r.get("density_fair_per_mm2") or {}
 
     def img(path, cap):
         return f'<div class="fig"><img src="{_b64_scaled(path)}"><div class="cap">{cap}</div></div>'
 
     sens_rows = "".join(
-        f"<tr><td>{k}</td><td>{v['shared']}</td><td>{v['oct_only']}</td><td>{v['imm_only']}</td></tr>"
+        f"<tr class='{'chosen' if v.get('used') else ''}'><td>{v.get('radius_px', '—')} px "
+        f"({v.get('factor', k)}×{', gebruikt' if v.get('used') else ''})</td><td>{v['shared']}</td>"
+        f"<td>{_px(v.get('expected_chance_shared'), 0)}</td><td>{_px(v.get('excess_shared'), 0)}</td>"
+        f"<td>{v['oct_only']}</td><td>{v['imm_only']}</td></tr>"
         for k, v in sens.items())
+    chance_html = _chance_text(r)
+    mc = r.get("match_chance") or {}
 
     html = f"""<!doctype html><html lang="nl"><head><meta charset="utf-8">
 <title>Poriën-analyse rapport</title><style>{_CSS}</style></head><body>
@@ -210,19 +342,20 @@ def build(out_dir, r, date_str=""):
 <div class="sub">OCT: <b>{oct_name}</b> &nbsp;·&nbsp; immunolabel: <b>{imm_name}</b> &nbsp;·&nbsp; {date_str}</div>
 
 <div class="summary">
-  <div class="kpi"><div class="n">{ff['oct']} / {ff['imm']}</div><div class="l">poriën in AOI (OCT / immuno, eerlijk gebied)</div></div>
-  <div class="kpi"><div class="n">{mf['shared']}</div><div class="l">gedeelde (gematchte) poriën</div></div>
-  <div class="kpi"><div class="n">{ipd['matched_oct']['median']:.0f} µm</div><div class="l">interporie-afstand gematchte poriën</div></div>
-  <div class="kpi"><div class="n">{t['residual_mean_px']:.1f} px</div><div class="l">registratie-residu (gem.)</div></div>
+  <div class="kpi"><div class="n">{ff['oct']} / {ff['imm']}</div><div class="l">poriën in het eerlijke gebied (OCT / immuno)</div></div>
+  <div class="kpi"><div class="n">{mf['shared']}</div><div class="l">gedeelde (gematchte) poriën{f" — ≈{mc['excess_shared']:.0f} boven toeval (≈{mc['expected_chance_shared']:.0f} toeval)" if mc.get('expected_chance_shared') is not None else ''}</div></div>
+  <div class="kpi"><div class="n">{_px((fip.get('oct') or {}).get('median'), 0)} µm</div><div class="l">interporie-afstand (OCT, alle poriën in het eerlijke gebied)</div></div>
+  {reg_kpi}
 </div>
 
 <h2>Registratie</h2>
+{reg_warn}
 <div class="cols">
  <div>{img(os.path.join(out_dir,'overlay.png'), 'OCT (magenta) over immunolabel (groen). Gele/cyaan stippen = ankerpunten.')}</div>
  <div>
   <table>
    <tr><th class="l">Transform</th><td>{t['kind']}{' + poriën-verfijning' if t.get('refined_with_pores') else ''}</td></tr>
-   <tr><td class="l">Residu ankerpunten</td><td>{t['residual_mean_px']:.1f} px gem. (max {t['residual_max_px']:.1f})</td></tr>
+   {reg_rows}
    {(f"<tr><td class='l'>Residu vóór→na verfijning</td><td>{t['residual_landmarks_only_px']:.1f} → {t['residual_after_refine_px']:.1f} px ({t['n_pore_pairs_used']} poriën-paren)</td></tr>") if t.get('refined_with_pores') else ""}
    <tr><td class="l">Schaal</td><td>{t['scale']:.3f} (OCT→immuno)</td></tr>
    <tr><td class="l">Rotatie</td><td>{t['rotation_deg']:.1f}°</td></tr>
@@ -230,27 +363,30 @@ def build(out_dir, r, date_str=""):
    <tr><td class="l">Aantal ankerpunten</td><td>{t['n_points']}</td></tr>
    <tr><td class="l">Kalibratie</td><td>{cal['x']:.2f} × {cal['y']:.2f} µm/px (OCT {cal['oct_mm'][0]:.0f}×{cal['oct_mm'][1]:.0f} mm)</td></tr>
   </table>
-  <div class="note">De registratie steunt op handmatige ankerpunten. Het <b>residu</b> is de
-   kwaliteitsmaat; {t['residual_mean_px']:.0f} px ≈ {t['residual_mean_px']*cal['x']:.0f} µm.</div>
+  {reg_comp}
+  <div class="note">{reg_note}</div>
  </div>
 </div>
 
 <h2>1 · Poriëntelling in de area of interest</h2>
-<p>De AOI is de <b>volledige OCT-beeldarea</b> ({r['roi_mm2']:.1f} mm²); via de registratie wordt
-<b>dezelfde area</b> in het immunolabel-beeld aangehouden. {r['roi_covered_by_print_pct']}% van de
-AOI valt binnen de gelabelde afdruk (het "eerlijke gebied", waar beide modaliteiten signaal hebben).</p>
+<p>De <b>AOI</b> is de volledige OCT-beeldarea ({r['roi_mm2']:.1f} mm²); via de registratie wordt
+dezelfde area in het immunolabel-beeld aangehouden. Het <b>eerlijke gebied</b> is het deel van de AOI
+waar het immunolabel-beeld afdruk-signaal heeft ({fr['mm2']:.1f} mm², {fr['pct_of_aoi']}% van de AOI):
+alleen daar kunnen beide methodes een porie zien. Buiten het eerlijke gebied is elke OCT-porie per
+definitie "alleen-OCT".</p>
 <div class="cols">
  <div>
   <table>
    <tr><th class="l">Gebied</th><th>OCT</th><th>immunolabel</th></tr>
-   <tr><td class="l">volledige AOI</td><td>{cf['oct']}</td><td>{cf['imm']}</td></tr>
-   <tr><td class="l">eerlijk gebied (AOI ∩ afdruk)</td><td>{ff['oct']}</td><td>{ff['imm']}</td></tr>
-   <tr><td class="l">dichtheid (/mm²)</td><td>{r['density_per_mm2']['oct']}</td><td>{r['density_per_mm2']['imm']}</td></tr>
+   <tr><td class="l">AOI ({r['roi_mm2']:.1f} mm²)</td><td>{cf['oct']}</td><td>{cf['imm']}</td></tr>
+   <tr><td class="l">eerlijk gebied — AOI ∩ immuno-signaal ({fr['mm2']:.1f} mm²)</td><td>{ff['oct']}</td><td>{ff['imm']}</td></tr>
+   <tr><td class="l">dichtheid AOI (/mm²)</td><td>{r['density_per_mm2']['oct']}</td><td>{r['density_per_mm2']['imm']}</td></tr>
+   <tr><td class="l">dichtheid eerlijk gebied (/mm²)</td><td>{dfr.get('oct', '—')}</td><td>{dfr.get('imm', '—')}</td></tr>
   </table>
  </div>
  <div>{img(f_counts, 'Poriëntelling per modaliteit.')}</div>
 </div>
-{('<div class="cols"><div>' + img(os.path.join(out_dir,'overlay.png'), 'Volledige ROI (OCT-area).') + '</div><div>' + img(os.path.join(out_dir,'overlay_aoi.png'), 'Alleen de AOI (ROI ∩ immuno-afdruk); buiten de AOI gedimd.') + '</div></div>') if os.path.exists(os.path.join(out_dir,'overlay_aoi.png')) else ''}
+{('<div class="cols"><div>' + img(os.path.join(out_dir,'overlay.png'), 'Volledige AOI (OCT-area).') + '</div><div>' + img(os.path.join(out_dir,'overlay_aoi.png'), 'Alleen het eerlijke gebied (AOI ∩ immuno-signaal); daarbuiten gedimd.') + '</div></div>') if os.path.exists(os.path.join(out_dir,'overlay_aoi.png')) else ''}
 
 <h2>2 · Matching van poriën</h2>
 <p>{_match_method_text(r)}
@@ -260,28 +396,41 @@ Cijfers voor het eerlijke gebied.</p>
  <div>{img(os.path.join(out_dir,'analysis.png'), 'Ruimtelijke matching-kaart: groen=gedeeld, magenta=alleen-OCT, geel=alleen-immuno. Oranje=AOI, blauw=eerlijk gebied.')}</div>
  <div>
   {img(f_match, 'Verdeling gedeeld / alleen-OCT / alleen-immuno.')}
+  {img(f_radius, 'Gedeelde poriën, verwacht door toeval en boven toeval, per match-straal. De gekozen straal heeft de meeste poriën boven toeval.') if f_radius else ''}
   <table>
-   <tr><th class="l">{'Drempel' if r.get('match_method')=='matlab' else 'Match-straal'}</th><th>gedeeld</th><th>alleen OCT</th><th>alleen immuno</th></tr>
+   <tr><th class="l">{'Positie-poort (drempel × factor)' if r.get('match_method')=='matlab' else 'Match-straal'}</th><th>gedeeld</th><th>verwacht door toeval</th><th>boven toeval</th><th>alleen OCT</th><th>alleen immuno</th></tr>
    {sens_rows}
   </table>
-  <div class="cap">Gevoeligheid ({'gecombineerde-afstand drempel' if r.get('match_method')=='matlab' else '× mediane poriën-afstand'}).</div>
+  <div class="cap">Gevoeligheid rond de gebruikte straal (eerlijk gebied). "Verwacht door toeval" = de
+   toevalsbaseline (zie hieronder) bij die straal.</div>
+  {chance_html}
   <p style="font-size:13px">Positie-overeenkomst van gematchte paren: <b>{_stat(r['matched_pair_agreement_um'])}</b>.</p>
  </div>
 </div>
 
-<h2>3 · Interporie-afstand van gematchte poriën</h2>
-<p>Nearest-neighbour afstand tussen poriën (in µm, via de OCT-kalibratie), berekend over de
-<b>gematchte</b> poriën — de kern van doelstelling 3.</p>
+<h2>3 · Interporie-afstand</h2>
+<p>Nearest-neighbour afstand tussen poriën (in µm, via de OCT-kalibratie), over <b>alle poriën in het
+eerlijke gebied</b>, per methode. OCT detecteert de meeste poriën en is daarom de <b>beste schatting</b>;
+immuno mist poriën, waardoor de afstand hoger uitvalt. Poriën die dichter bij de rand van het gebied
+liggen dan bij hun buur zijn weggelaten (hun echte buur kan buiten het gebied liggen); de overige
+zijn gewogen volgens Hanisch, zodat dat weglaten de afstand niet naar beneden trekt.</p>
 <div class="cols">
  <div>
   <table>
    <tr><th class="l">Set</th><th>mediaan</th><th>gem.</th><th>sd</th><th>n</th></tr>
-   <tr><td class="l">gematchte poriën — OCT</td><td>{ipd['matched_oct']['median']:.0f}</td><td>{ipd['matched_oct']['mean']:.0f}</td><td>{ipd['matched_oct']['sd']:.0f}</td><td>{ipd['matched_oct']['n']}</td></tr>
-   <tr><td class="l">gematchte poriën — immuno</td><td>{ipd['matched_imm']['median']:.0f}</td><td>{ipd['matched_imm']['mean']:.0f}</td><td>{ipd['matched_imm']['sd']:.0f}</td><td>{ipd['matched_imm']['n']}</td></tr>
-   <tr><td class="l">alle AOI-poriën — OCT (context)</td><td>{ipd['all_oct']['median']:.0f}</td><td>{ipd['all_oct']['mean']:.0f}</td><td>{ipd['all_oct']['sd']:.0f}</td><td>{ipd['all_oct']['n']}</td></tr>
-   <tr><td class="l">alle AOI-poriën — immuno (context)</td><td>{ipd['all_imm']['median']:.0f}</td><td>{ipd['all_imm']['mean']:.0f}</td><td>{ipd['all_imm']['sd']:.0f}</td><td>{ipd['all_imm']['n']}</td></tr>
+   {_ipd_row('<b>OCT — alle poriën, eerlijk gebied</b> (beste schatting)', fip.get('oct'), bold=True)}
+   {_ipd_row('immuno — alle poriën, eerlijk gebied', fip.get('imm'))}
+   <tr><td class="l" colspan="5" style="color:#666;font-size:12px">Rand-correctie: {fip.get('n_excluded_edge', {}).get('oct', '—')} van {fip.get('n_in_region', {}).get('oct', '—')} OCT- en
+     {fip.get('n_excluded_edge', {}).get('imm', '—')} van {fip.get('n_in_region', {}).get('imm', '—')} immuno-poriën weggelaten.</td></tr>
+   <tr><th class="l" colspan="5">Context</th></tr>
+   {_ipd_row('alle AOI-poriën — OCT (zonder rand-correctie)', ipd.get('all_oct'))}
+   {_ipd_row('alle AOI-poriën — immuno (zonder rand-correctie)', ipd.get('all_imm'))}
+   {_ipd_row('gematchte poriën — OCT ⚠ naar boven vertekend', ipd.get('matched_oct'))}
+   {_ipd_row('gematchte poriën — immuno ⚠ naar boven vertekend', ipd.get('matched_imm'))}
   </table>
-  <div class="cap">Waarden in µm.</div>
+  <div class="cap">Waarden in µm. De afstand binnen de <b>gematchte</b> subset is naar boven vertekend: die
+   subset is ijler (niet elke porie is gematcht), dus de dichtstbijzijnde gematchte buur ligt verder weg.</div>
+  <p style="font-size:13px">Positie-overeenkomst van gematchte paren (OCT ↔ immuno): <b>{_stat(r['matched_pair_agreement_um'])}</b>.</p>
  </div>
  <div>{img(f_ipd, 'Interporie-afstand (mediaan ± sd).')}</div>
 </div>
@@ -293,12 +442,12 @@ Cijfers voor het eerlijke gebied.</p>
 <h2>Methode &amp; kanttekeningen</h2>
 <ul style="font-size:13px">
  <li>Detectie: white-tophat + lokale maxima (OCT grijswaarden; immuno rood kanaal, afdruk-mask).</li>
- <li>Registratie: {t['n_points']} handmatige ankerpunten → {t['kind']} transform (OCT→immuno).</li>
+ <li>Registratie: {t['n_points']} handmatige ankerpunten → {_KIND_NL.get(t['kind'], t['kind'])} transform (OCT→immuno){', automatisch gekozen op laagste leave-one-out-fout' if t.get('selection') == 'auto' else ''}.</li>
  <li>Fysieke maten uit de OCT-kalibratie ({cal['oct_mm'][0]:.0f}×{cal['oct_mm'][1]:.0f} mm).</li>
  <li>Het OCT/immuno-telverschil is deels detectiegevoeligheid (immuno-signaal is dimmer/onvollediger);
      de immuno-telling is een <b>ondergrens</b>. "Alleen-immuno" kan echte poriën óf labelruis zijn.</li>
- <li>De interporie-afstand van gematchte poriën ligt hoger dan die van álle poriën omdat de gematchte
-     set dunner is; beide zijn opgenomen.</li>
+ <li>De interporie-afstand wordt over álle poriën in het eerlijke gebied bepaald (met rand-correctie);
+     die van gematchte poriën ligt hoger omdat de gematchte set ijler is en staat alleen als context.</li>
 </ul>
 
 <footer>Gegenereerd door porepair · bestanden: report.html · RESULTS.md · results.json · matched_pairs.csv · overlay.png · analysis.png</footer>

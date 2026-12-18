@@ -8,8 +8,9 @@ willekeurige OCT+immuno-beeldparen. Volledige handleiding: `porepair/README.md`.
 extra installatie). Drie stappen, met een stepper bovenin:
 1. **Beelden** — alleen selecteren, geen detectie.
 2. **Overlay** — ankerpunten klikken → transform fitten → preview van het **overeenkomende
-   gebied (AOI)** vóórdat er iets gedetecteerd wordt (`analyze.compute_aoi()`, gedeeld met de
-   analysestap zodat preview = werkelijkheid).
+   gebied (AOI)** en het **eerlijke gebied** (AOI ∩ immuno-signaal, blauw) vóórdat er iets
+   gedetecteerd wordt (`analyze.compute_regions()`, gedeeld met de analysestap zodat preview =
+   werkelijkheid).
 3. **Poriën** — detectie (incl. immuno-enhancement, [[pore-detection]]) draait **binnen die AOI**;
    tunen + optionele extra rechthoek/polygoon-beperking; dan "Analyse + opslaan".
 
@@ -26,14 +27,15 @@ python -m porepair analyze --out out --points points.json --oct-mm 10x10
   controlebeelden én `point_picker.html` ([[landmark-picker]]). Drempel adaptief (knik van de
   count-curve), overschrijfbaar met `--oct-thr/--imm-thr`.
 - **pick** — (her)genereert alleen de picker (handig na parametertweaks).
-- **analyze** — fit transform ([[registration]], `--transform affine|similarity|tps`) en draait
+- **analyze** — fit transform ([[registration]], `--transform auto|similarity|affine|tps`, default auto) en draait
   de analyse ([[analysis-metrics]]); schrijft `RESULTS.md`, `results.json`, `analysis.png`,
   `overlay.png`, `matched_pairs.csv`.
 
 ## Modules
 - `detect.py` — top-hat + lokale maxima + adaptieve drempel; OCT- vs afdruk-mask.
 - `orient.py` — oriëntatieveld ([[ridge-orientation-and-singular-points]]).
-- `transform.py` — `Transform`-klasse (affine/similarity/tps), forward + inverse.
+- `transform.py` — `Transform`-klasse (affine/similarity/tps), forward + inverse;
+  `loo_errors` / `select_transform` (leave-one-out-fout, auto-keuze).
 - `analyze.py` — telling, mutual-NN matching, interporie-afstand in µm, visualisatie, rapport.
 - `picker.py` — bouwt de zelfstandige HTML-picker (beelden ingebed).
 - `cli.py` / `__main__.py` — de CLI.

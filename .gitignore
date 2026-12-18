@@ -6,8 +6,8 @@ __pycache__/
 
 # Generated analysis outputs (regenerable, large; also embed the source images as base64)
 out/
-out2/
-out3/
+out[0-9]*/
+out_*/
 point_picker.html
 *.xlsx
 *.docx

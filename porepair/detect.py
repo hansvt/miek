@@ -298,3 +298,34 @@ def draw_rejections(det):
         cv2.circle(vis, (int(round(r["x"])), int(round(r["y"]))), 5,
                    _REASON_COLOR.get(r["reason"], (0, 0, 255)), 1, cv2.LINE_AA)
     return vis
+
+
+def immuno_signal_mask(image_bgr, aoi, channel="red", signal_frac=0.25, blur_sigma=15.0,
+                       min_frac=0.01, close=31):
+    """Stage 2 — where the immuno image actually has print signal, computed INSIDE the AOI.
+
+    The red channel is blurred (sigma ~ half a ridge period, so ridges and furrows merge into
+    a local labelling level). The threshold sits between the background level (5th percentile
+    of the whole blurred image, i.e. off-print) and the print level (95th percentile inside the
+    AOI): bg + signal_frac x (print - bg). This adapts to exposure and, unlike a percentile
+    inside the AOI, keeps the whole AOI when all of it has signal. Components smaller than
+    `min_frac` of the AOI are dropped and holes are filled (dark furrows/cores are print too).
+    Returns a uint8 mask, 1 = AOI pixel with immuno signal ("fair region")."""
+    aoi = (np.asarray(aoi) > 0)
+    if not aoi.any():
+        return np.zeros(aoi.shape, np.uint8)
+    gray = image_bgr[:, :, CHANNELS[channel]] if image_bgr.ndim == 3 else image_bgr
+    blur = cv2.GaussianBlur(gray.astype(np.float32), (0, 0), float(blur_sigma))
+    bg = float(np.percentile(blur, 5))
+    hi = float(np.percentile(blur[aoi], 95))
+    if hi - bg < 2.0:                                  # no print contrast inside the AOI
+        return np.zeros(aoi.shape, np.uint8)
+    m = ((blur > bg + signal_frac * (hi - bg)) & aoi).astype(np.uint8)
+    if close:
+        m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (close, close)))
+    n, lab, st, _ = cv2.connectedComponentsWithStats(m)
+    keep = np.zeros(n, bool)
+    keep[1:] = st[1:, cv2.CC_STAT_AREA] >= min_frac * aoi.sum()
+    m = keep[lab].astype(np.uint8)
+    m = ndi.binary_fill_holes(m).astype(np.uint8)
+    return (m & aoi).astype(np.uint8)

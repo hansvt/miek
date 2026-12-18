@@ -1,4 +1,7 @@
-"""ROI pore counting, cross-modality matching, and inter-pore distance."""
+"""Pore counting (AOI and fair region), cross-modality matching, and inter-pore distance.
+
+AOI = the OCT valid-tissue area mapped into the immuno frame. Fair region = the part of the AOI
+where the immuno image has print signal (where both methods can see a pore)."""
 import os
 import csv
 import json
@@ -6,11 +9,15 @@ from datetime import datetime
 import numpy as np
 import cv2
 from scipy.spatial import cKDTree
+from scipy.ndimage import distance_transform_edt
 
-from .transform import Transform
-from .detect import enhance
+from .transform import Transform, select_transform
+from .detect import enhance, immuno_signal_mask
 from . import report
 from . import overlay_viewer
+
+
+REG_WARN_FRAC = 0.5      # warn when LOO max error > this fraction of the immuno pore spacing
 
 
 def _med_nn(pts):
@@ -18,6 +25,43 @@ def _med_nn(pts):
         return np.nan
     d, _ = cKDTree(pts).query(pts, k=2)
     return np.median(d[:, 1])
+
+
+def _nn_edge_corrected(xy_px, xy_um, region):
+    """Stage 4 — nearest-neighbour distance per pore inside `region`, border-corrected with the
+    Hanisch estimator. NN is searched among the pores inside the region only. A pore closer to
+    the region edge than to its nearest neighbour is left out (its true neighbour may lie outside
+    the region). Simply dropping those pores biases the result low, because pores with a long NN
+    distance are dropped more often; Hanisch weighting (1 / area of the region shrunk by that
+    pore's NN distance) removes that bias. The edge test is done in immuno pixels (`xy_px`);
+    distances are reported in µm from `xy_um` for the same neighbour pairs.
+    Returns (distances_um, weights, n_in_region, n_excluded) for the kept pores."""
+    n = len(xy_px)
+    if n < 2:
+        return np.array([]), np.array([]), n, 0
+    H, W = region.shape
+    edge = distance_transform_edt(region > 0)
+    xi = np.clip(np.round(xy_px[:, 0]).astype(int), 0, W - 1)
+    yi = np.clip(np.round(xy_px[:, 1]).astype(int), 0, H - 1)
+    d_px, j = cKDTree(xy_px).query(xy_px, k=2)
+    keep = edge[yi, xi] >= d_px[:, 1]
+    d_um = np.linalg.norm(xy_um - xy_um[j[:, 1]], axis=1)
+    vals = np.sort(edge[region > 0])
+    eroded_area = len(vals) - np.searchsorted(vals, d_px[keep, 1])       # px with edge >= d
+    w = 1.0 / np.maximum(eroded_area, 1)
+    return d_um[keep], w, n, int((~keep).sum())
+
+
+def _wstats(d, w):
+    """Weighted median / mean / sd (+ unweighted n) for Hanisch-weighted NN distances."""
+    if len(d) == 0:
+        return None
+    o = np.argsort(d)
+    c = np.cumsum(w[o])
+    med = float(d[o][np.searchsorted(c, 0.5 * c[-1])])
+    mean = float(np.average(d, weights=w))
+    sd = float(np.sqrt(np.average((d - mean) ** 2, weights=w)))
+    return {"median": med, "mean": mean, "sd": sd, "n": int(len(d))}
 
 
 def _nn(pts):
@@ -72,11 +116,13 @@ def _save_numbered_map(base_gray, coords_px, rows, out_path, color=(0, 0, 255)):
     cv2.imwrite(out_path, vis)
 
 
-def _matlab_match(Om, I, oct_area_um, imm_area_um, thr=0.1):
+def _matlab_match(Om, I, oct_area_um, imm_area_um, thr=0.1, gate_px=None):
     """MATLAB-style matching (OCT_FM.txt): combine normalised position + area into one
     feature vector, then bidirectional nearest-neighbour with a single distance threshold.
     Positions are normalised by the max [x,y] over both sets; areas (in µm², comparable)
-    by the max area over both. Falls back to position-only if areas are missing."""
+    by the max area over both. Falls back to position-only if areas are missing.
+    `gate_px` (Stage 3): pairs farther apart than this in position are never matched. Without
+    it, thr=0.1 of the image extent allows pairs several pore spacings apart."""
     maxXY = np.maximum(Om.max(0), I.max(0))
     maxXY[maxXY == 0] = 1.0
     f1, f2 = Om / maxXY, I / maxXY
@@ -89,15 +135,18 @@ def _matlab_match(Om, I, oct_area_um, imm_area_um, thr=0.1):
     _, j2 = tO.query(f2)
     shared = [(i, int(j1[i]), float(d1[i])) for i in range(len(f1))
               if d1[i] <= thr and j2[j1[i]] == i]
+    if gate_px is not None:
+        shared = [sh for sh in shared if np.linalg.norm(Om[sh[0]] - I[sh[1]]) <= gate_px]
     return shared, {s[0] for s in shared}, {s[1] for s in shared}
+
+
+SIGNAL_FRAC = 0.25       # immuno signal threshold: bg + frac x (print - bg), see immuno_signal_mask
 
 
 def compute_aoi(T, oct_valid, imm_print, Hh, Ww):
     """Forward-map the OCT valid-tissue mask through transform T into the immuno frame to get
-    `roi` (= objective-1's full ROI expressed in immuno pixels), then intersect with the
-    immuno print body for `overlap` (= the AOI / "eerlijk gebied", where both modalities have
-    signal). Shared by the CLI/GUI analyze step and the app's step-2 "compute overlay" preview,
-    so the AOI the user sees before detection is exactly the AOI used for counting."""
+    `roi` (= the AOI: the full OCT area expressed in immuno pixels), and intersect it with
+    `imm_print` for `overlap`. Use `compute_regions` for the AOI + fair region pair."""
     ys, xs = np.where(oct_valid > 0)
     sub = slice(None, None, 3)
     mapped = T.apply(np.stack([xs[sub], ys[sub]], 1).astype(float))
@@ -111,6 +160,58 @@ def compute_aoi(T, oct_valid, imm_print, Hh, Ww):
     return roi, overlap
 
 
+def compute_regions(T, oct_valid, imm_bgr, signal_frac=SIGNAL_FRAC):
+    """AOI and fair region in immuno pixels. AOI = mapped OCT valid tissue (the step-2 overlay
+    footprint). Fair region = the part of the AOI where the immuno image has print signal
+    (computed inside the AOI, Stage 2). Shared by `run` and the app's step-2 preview, so what
+    the user sees before detection is exactly what is used for counting."""
+    Hh, Ww = imm_bgr.shape[:2]
+    roi, _ = compute_aoi(T, oct_valid, np.ones((Hh, Ww), np.uint8), Hh, Ww)
+    fair = immuno_signal_mask(imm_bgr, roi, signal_frac=signal_frac)
+    return roi, fair
+
+
+SENS_FACTORS = (0.75, 1.0, 1.25)   # sensitivity rows: radius (or MATLAB threshold) x factor
+CHANCE_SHIFT = 3.0                 # chance baseline: shift OCT pores by this x pore spacing ...
+CHANCE_DIRS = 8                    # ... in this many directions
+RADIUS_GRID = tuple(round(f, 2) for f in np.arange(0.10, 1.001, 0.05))   # auto radius: x pore spacing
+
+
+def _region_stats(shared, in_O, in_I):
+    """Shared / OCT-only / immuno-only counts within a region (pairs need both ends inside)."""
+    sh = [s for s in shared if in_O[s[0]] and in_I[s[1]]]
+    return {"shared": len(sh), "oct_only": int(in_O.sum()) - len({s[0] for s in sh}),
+            "imm_only": int(in_I.sum()) - len({s[1] for s in sh})}
+
+
+def _chance_baseline(match, Om, I, in_region, spacing, aO=None, aI=None):
+    """How often an OCT pore 'matches' by chance. Pores sit on a quasi-regular pattern, so a
+    wrong but nearby immuno pore can fall inside the match radius. The mapped OCT pores are
+    shifted by CHANCE_SHIFT x the pore spacing in CHANCE_DIRS directions (far enough that no
+    pore can meet its true partner), matched again with the same method and radius against the
+    fair-region immuno pores, and the fraction of shifted OCT pores (inside the fair region)
+    that still match is the chance rate."""
+    keep_I = in_region(I)
+    I_f = I[keep_I]
+    aI_f = aI[keep_I] if aI is not None else None
+    n_kept = n_shared = 0
+    per_shift = []
+    for k in range(CHANCE_DIRS):
+        ang = 2 * np.pi * k / CHANCE_DIRS
+        Os = Om + CHANCE_SHIFT * spacing * np.array([np.cos(ang), np.sin(ang)])
+        keep = in_region(Os)
+        if keep.sum() < 10 or len(I_f) < 2:
+            continue
+        sh = match(Os[keep], I_f, aO[keep] if aO is not None else None, aI_f)
+        n_kept += int(keep.sum()); n_shared += len(sh)
+        per_shift.append(round(len(sh) / keep.sum(), 3))
+    if n_kept == 0:
+        return None
+    return {"chance_frac": round(n_shared / n_kept, 3), "per_shift_frac": per_shift,
+            "shift_px": round(CHANCE_SHIFT * spacing, 1), "shift_x_spacing": CHANCE_SHIFT,
+            "n_shifts": len(per_shift)}
+
+
 def _mutual_match(Om, I, radius):
     tO, tI = cKDTree(Om), cKDTree(I)
     dO, jO = tI.query(Om)
@@ -119,10 +220,10 @@ def _mutual_match(Om, I, radius):
     return shared, {s[0] for s in shared}, {s[1] for s in shared}
 
 
-def run(out_dir, points_path, oct_mm=(10.0, 10.0), transform_kind="affine",
-        match_frac=0.45, radii_fracs=(0.35, 0.45, 0.55), match_margin_k=0.5,
+def run(out_dir, points_path, oct_mm=(10.0, 10.0), transform_kind="auto",
+        match_frac=0.45, match_margin_k=0.5,
         refine_with_pores=False, refine_iters=3, refine_weight=3, imm_points_path=None,
-        match_method="mutual-nn", match_thresh=0.1):
+        match_method="mutual-nn", match_thresh=0.1, signal_frac=SIGNAL_FRAC, radius_mode="auto"):
     meta = json.load(open(os.path.join(out_dir, "meta.json")))
     oct_bgr = cv2.imread(meta["oct"])
     imm_bgr = cv2.imread(meta["imm"])
@@ -134,16 +235,23 @@ def run(out_dir, points_path, oct_mm=(10.0, 10.0), transform_kind="affine",
     if imm_points_path:                       # WI-E: use manually curated immuno pores
         cur = json.load(open(imm_points_path))["points"]
         Ipts = np.array(cur, float).reshape(-1, 2)          # already [x,y]
-        imm_eqr = None
     else:
         Ipts = np.load(os.path.join(out_dir, "imm_pts.npy")).astype(float)[:, ::-1]
     oct_valid = np.load(os.path.join(out_dir, "oct_valid.npy"))
-    imm_print = np.load(os.path.join(out_dir, "imm_valid.npy"))
-    # per-immuno-pore region size (WI-4 match margin); only aligned when region is primary
+    # per-immuno-pore region size (WI-4 match margin); only aligned when region is primary.
+    # Curated points have no regions of their own: every pore gets the median auto-detected
+    # radius (the halo margin still applies), and areas are not used (`imm_area_known`).
     eqr_path = os.path.join(out_dir, "imm_equiv_radius.npy")
-    imm_eqr = np.load(eqr_path) if os.path.exists(eqr_path) else None
-    if imm_eqr is not None and len(imm_eqr) != len(Ipts):
-        imm_eqr = None
+    auto_eqr = np.load(eqr_path) if os.path.exists(eqr_path) else None
+    imm_area_known = False
+    if imm_points_path:
+        imm_eqr = (np.full(len(Ipts), float(np.median(auto_eqr)))
+                   if auto_eqr is not None and len(auto_eqr) else None)
+        eqr_source = "median of auto-detected regions (curated points)" if imm_eqr is not None else "none"
+    elif auto_eqr is not None and len(auto_eqr) == len(Ipts):
+        imm_eqr, imm_area_known, eqr_source = auto_eqr, True, "per-pore detected region"
+    else:
+        imm_eqr, eqr_source = None, "none"
 
     pj = json.load(open(points_path))["pairs"]
     O_lm = np.array([p["o"] for p in pj], float)
@@ -154,8 +262,9 @@ def run(out_dir, points_path, oct_mm=(10.0, 10.0), transform_kind="affine",
                    np.clip(Opts[:, 0].astype(int), 0, Woct - 1)] > 0
     O = Opts[oi]
 
-    # initial transform from manual landmarks
-    T = Transform(transform_kind, O_lm, I_lm)
+    # initial transform from manual landmarks; "auto" = lowest leave-one-out error (Stage 1)
+    T, tsel = select_transform(transform_kind, O_lm, I_lm)
+    transform_kind = T.kind
 
     def lm_resid(tr):
         d = np.linalg.norm(tr.apply(O_lm) - I_lm, axis=1)
@@ -195,14 +304,30 @@ def run(out_dir, points_path, oct_mm=(10.0, 10.0), transform_kind="affine",
     tinfo["residual_landmarks_only_px"] = round(res0_mean, 2)
     tinfo["residual_after_refine_px"] = round(res1_mean, 2)
     tinfo["n_pore_pairs_used"] = n_pore_pairs
+    # registration error on anchors NOT used for the fit (anchor-only fits, so it stays
+    # comparable with/without pore refinement); immuno px -> um via the transform scale
+    tinfo.update(tsel)
+    imm_um_px = float(np.sqrt(SX * SY) / max(tinfo["scale"], 1e-9))
+    tinfo["imm_um_per_px"] = round(imm_um_px, 2)
+    if tinfo["loo_mean_px"] is not None:
+        tinfo["loo_mean_um"] = round(tinfo["loo_mean_px"] * imm_um_px, 1)
+        tinfo["loo_max_um"] = round(tinfo["loo_max_px"] * imm_um_px, 1)
     Om = T.apply(O)
-    roi, overlap = compute_aoi(T, oct_valid, imm_print, Hh, Ww)
+    roi, overlap = compute_regions(T, oct_valid, imm_bgr, signal_frac)       # AOI, fair region
 
     ii = roi[np.clip(Ipts[:, 1].astype(int), 0, Hh - 1),
              np.clip(Ipts[:, 0].astype(int), 0, Ww - 1)] > 0
     I = Ipts[ii]
 
     nn_imm = _med_nn(I)
+    # warn when the registration error is comparable to the pore spacing: then a pore can be
+    # matched to its neighbour instead of itself
+    loo_max = tinfo.get("loo_max_px")
+    reg_check = {"loo_max_px": loo_max, "imm_pore_spacing_px": round(float(nn_imm), 1),
+                 "limit_frac": REG_WARN_FRAC, "warning": False}
+    if loo_max is not None and np.isfinite(nn_imm) and nn_imm > 0:
+        reg_check["loo_max_over_spacing"] = round(loo_max / nn_imm, 2)
+        reg_check["warning"] = bool(loo_max > REG_WARN_FRAC * nn_imm)
     base_radius = match_frac * nn_imm                       # spacing-based term
     # WI-4: add an error margin for immuno's "halo" (excreted material) = k * median pore-region radius
     med_eqr = float(np.median(imm_eqr[ii])) if imm_eqr is not None and ii.any() else 0.0
@@ -215,26 +340,87 @@ def run(out_dir, points_path, oct_mm=(10.0, 10.0), transform_kind="affine",
     oct_area_path = os.path.join(out_dir, "oct_area.npy")
     oct_area_all = np.load(oct_area_path) if os.path.exists(oct_area_path) else None
     oct_area_um = (oct_area_all[oi] * SX * SY) if oct_area_all is not None and len(oct_area_all) == len(Opts) else None
-    imm_area_um = (np.pi * (imm_eqr[ii] ** 2) * SX * SY / scale2) if imm_eqr is not None and ii.any() else None
+    imm_area_um = (np.pi * (imm_eqr[ii] ** 2) * SX * SY / scale2) if imm_area_known and ii.any() else None
 
-    sens = {}
-    if match_method == "matlab":
-        for th in (0.05, 0.1, 0.15):
-            sh, mO, mI = _matlab_match(Om, I, oct_area_um, imm_area_um, th)
-            sens[th] = (len(sh), len(O) - len(mO), len(I) - len(mI))
-        shared, mO, mI = _matlab_match(Om, I, oct_area_um, imm_area_um, match_thresh)
-    else:
-        for fr in radii_fracs:
-            sh, mO, mI = _mutual_match(Om, I, fr * nn_imm)
-            sens[fr] = (len(sh), len(O) - len(mO), len(I) - len(mI))
-        shared, mO, mI = _mutual_match(Om, I, radius)
+    def match(Om_, I_, aO, aI, r, thr_factor=1.0):
+        """The selected matching method at radius r (mutual-nn radius, or matlab position
+        gate); `thr_factor` also scales the matlab threshold for the sensitivity rows."""
+        if match_method == "matlab":
+            return _matlab_match(Om_, I_, aO, aI, match_thresh * thr_factor, gate_px=r)[0]
+        return _mutual_match(Om_, I_, r)[0]
 
     def in_ovl(xy):
         return overlap[np.clip(xy[:, 1].astype(int), 0, Hh - 1),
                        np.clip(xy[:, 0].astype(int), 0, Ww - 1)] > 0
     O_ovl, I_ovl = in_ovl(Om), in_ovl(I)
-    sh_ovl = [s for s in shared if O_ovl[s[0]] and I_ovl[s[1]]]
-    mO_o = {s[0] for s in sh_ovl}; mI_o = {s[1] for s in sh_ovl}
+    n_oct_fair = int(O_ovl.sum())
+
+    def match_and_chance(r, thr_factor=1.0):
+        """Match at radius r; fair-region stats incl. the chance level at that radius."""
+        sh = match(Om, I, oct_area_um, imm_area_um, r, thr_factor)
+        st = _region_stats(sh, O_ovl, I_ovl)
+        ch = _chance_baseline(lambda a, b, c, d: match(a, b, c, d, r, thr_factor),
+                              Om, I, in_ovl, nn_imm, oct_area_um, imm_area_um)
+        if ch:
+            st["chance_frac"] = ch["chance_frac"]
+            st["expected_chance_shared"] = round(ch["chance_frac"] * n_oct_fair, 1)
+            st["excess_shared"] = round(st["shared"] - st["expected_chance_shared"], 1)
+        return sh, st, ch
+
+    # Match radius (decision 2026-12-18): "auto" = the radius with the most shared pores ABOVE
+    # the chance level in the fair region; "fixed" = match_frac x spacing + halo margin (WI-4);
+    # a number = that radius in immuno px.
+    fixed_radius = radius
+    rsel = {"mode": radius_mode if isinstance(radius_mode, str) else "manual",
+            "fixed_formula_px": round(fixed_radius, 1), "candidates": []}
+    if isinstance(radius_mode, (int, float)) and not isinstance(radius_mode, bool):
+        radius = float(radius_mode)
+    elif radius_mode == "auto":
+        if np.isfinite(nn_imm) and nn_imm > 0 and n_oct_fair >= 10:
+            for f in RADIUS_GRID:
+                _, st, _ = match_and_chance(f * nn_imm)
+                if "excess_shared" in st:
+                    rsel["candidates"].append({"radius_px": round(f * nn_imm, 1), "x_spacing": f,
+                                               "shared": st["shared"],
+                                               "expected_chance_shared": st["expected_chance_shared"],
+                                               "excess_shared": st["excess_shared"]})
+        if rsel["candidates"]:
+            best = max(rsel["candidates"], key=lambda c: c["excess_shared"])   # first max = smallest radius
+            radius = best["x_spacing"] * nn_imm          # exact, not the rounded display value
+        else:
+            rsel["mode"] = "fixed (auto not possible: too few pores)"
+    elif radius_mode != "fixed":
+        raise ValueError(f"unknown radius_mode {radius_mode!r}")
+    rsel["chosen_px"] = round(radius, 1)
+    rsel["chosen_x_spacing"] = round(radius / nn_imm, 2) if np.isfinite(nn_imm) and nn_imm > 0 else None
+
+    shared, fair_stats, chance = match_and_chance(radius)
+    mO, mI = {s[0] for s in shared}, {s[1] for s in shared}
+    fair_stats = {k: fair_stats[k] for k in ("shared", "oct_only", "imm_only")}
+
+    # Stage 3: sensitivity around the radius actually used (fair region; full AOI alongside)
+    sens = {}
+    for f in SENS_FACTORS:
+        sh, row, _ = (shared, dict(fair_stats), chance) if f == 1.0 else match_and_chance(radius * f, f)
+        if f == 1.0 and chance:
+            row.update({"chance_frac": chance["chance_frac"],
+                        "expected_chance_shared": round(chance["chance_frac"] * n_oct_fair, 1)})
+            row["excess_shared"] = round(row["shared"] - row["expected_chance_shared"], 1)
+        row.update({"factor": f, "radius_px": round(radius * f, 1), "used": f == 1.0,
+                    "full_aoi": _region_stats(sh, np.ones(len(Om), bool), np.ones(len(I), bool))})
+        if match_method == "matlab":
+            row["matlab_thresh"] = round(match_thresh * f, 3)
+        sens[f"{f:.2f}x"] = row
+
+    # Stage 3: chance-match baseline in the fair region at the used radius
+    real_frac = fair_stats["shared"] / max(n_oct_fair, 1)
+    chance_info = {"real_frac": round(real_frac, 3), "n_oct_fair": n_oct_fair,
+                   "radius_px": round(radius, 1), "registration_loo_mean_px": tinfo.get("loo_mean_px"),
+                   "registration_loo_max_px": tinfo.get("loo_max_px")}
+    if chance:
+        chance_info.update(chance)
+        chance_info["expected_chance_shared"] = round(chance["chance_frac"] * n_oct_fair, 1)
+        chance_info["excess_shared"] = round(fair_stats["shared"] - chance_info["expected_chance_shared"], 1)
 
     # distances in micrometres
     def oct_um(xy):
@@ -253,6 +439,8 @@ def run(out_dir, points_path, oct_mm=(10.0, 10.0), transform_kind="affine",
         "all_imm": _nn(imm_um(I)),
     }
     roi_mm2 = float(oct_valid.sum() * SX * SY / 1e6)
+    fair_frac = float((overlap > 0).sum() / max((roi > 0).sum(), 1))   # area ratio is transform-invariant (affine)
+    fair_mm2 = roi_mm2 * fair_frac
 
     def st(a):
         a = np.asarray(a)
@@ -261,33 +449,50 @@ def run(out_dir, points_path, oct_mm=(10.0, 10.0), transform_kind="affine",
         return {"median": float(np.median(a)), "mean": float(a.mean()),
                 "sd": float(a.std()), "n": int(a.size)}
 
+    # Stage 4: headline inter-pore distance = all pores in the fair region, per method,
+    # border-corrected (decision 2026-12-18); the matched-subset NN stays as context only
+    ipd_fair = {"method": "nearest neighbour among pores in the fair region; pores closer to the "
+                          "region edge than to their nearest neighbour excluded; Hanisch-weighted",
+                "n_in_region": {}, "n_excluded_edge": {}}
+    for key, xy_px, xy_um in (("oct", Om[O_ovl], oct_um(O[O_ovl])), ("imm", I[I_ovl], imm_um(I[I_ovl]))):
+        d, w, n_in, n_ex = _nn_edge_corrected(xy_px, xy_um, overlap)
+        ipd_fair[key] = _wstats(d, w)
+        ipd_fair["n_in_region"][key] = n_in
+        ipd_fair["n_excluded_edge"][key] = n_ex
+
     results = {
         "images": {"oct": meta["oct"], "imm": meta["imm"]},
         "calibration_um_per_px": {"x": SX, "y": SY, "oct_mm": list(oct_mm)},
         "transform": tinfo,
+        "registration_check": reg_check,
         "imm_detection": {"detector": meta.get("imm_detect"), "params": meta.get("imm_params"),
                           "rejected": meta.get("imm_rejected"), "region_mask": meta.get("imm_region_mask")},
         "roi_mm2": roi_mm2,
-        "roi_covered_by_print_pct": round(100 * (overlap > 0).sum() / max((roi > 0).sum(), 1), 1),
+        "roi_covered_by_print_pct": round(100 * fair_frac, 1),
+        "fair_region": {"definition": "AOI ∩ immuno signal", "mm2": round(fair_mm2, 2),
+                        "pct_of_aoi": round(100 * fair_frac, 1), "signal_frac": signal_frac},
         "counts_full_roi": {"oct": int(len(O)), "imm": int(len(I))},
         "counts_fair_region": {"oct": int(O_ovl.sum()), "imm": int(I_ovl.sum())},
         "match_radius_px": round(radius, 1),
+        "match_radius_selection": rsel,
         "match_radius_detail": {"base_frac_x_NN": round(base_radius, 1),
                                 "margin_k_x_region": round(margin, 1),
                                 "match_frac": match_frac, "margin_k": match_margin_k,
-                                "median_region_radius_px": round(med_eqr, 1)},
+                                "median_region_radius_px": round(med_eqr, 1),
+                                "region_radius_source": eqr_source},
         "matching_full_roi": {"shared": len(shared), "oct_only": len(O) - len(mO),
                               "imm_only": len(I) - len(mI)},
-        "matching_fair_region": {"shared": len(sh_ovl),
-                                 "oct_only": int(O_ovl.sum() - len(mO_o)),
-                                 "imm_only": int(I_ovl.sum() - len(mI_o))},
+        "matching_fair_region": fair_stats,
         "match_method": match_method,
-        "match_radius_sensitivity": {
-            (f"thr={k:.2f}" if match_method == "matlab" else f"{k:.2f}xNN"):
-            {"shared": v[0], "oct_only": v[1], "imm_only": v[2]} for k, v in sens.items()},
+        "match_thresh": match_thresh if match_method == "matlab" else None,
+        "match_radius_sensitivity": sens,
+        "match_chance": chance_info,
+        "interpore_distance_fair_um": ipd_fair,
         "interpore_distance_um": {k: st(v) for k, v in ipd.items()},
         "matched_pair_agreement_um": st(pair_um),
         "density_per_mm2": {"oct": round(len(O) / roi_mm2, 2), "imm": round(len(I) / roi_mm2, 2)},
+        "density_fair_per_mm2": ({"oct": round(int(O_ovl.sum()) / fair_mm2, 2),
+                                  "imm": round(int(I_ovl.sum()) / fair_mm2, 2)} if fair_mm2 > 0 else None),
     }
 
     # CSV of matched pairs
@@ -409,24 +614,51 @@ def _write_report(out_dir, r):
     md = []
     md += [line(f"# Poriën-analyse — {os.path.basename(r['images']['oct'])} ↔ {os.path.basename(r['images']['imm'])}")]
     t = r["transform"]
-    md += [line(f"\n**Transform** ({t['kind']}): residu {t['residual_mean_px']:.1f} px gem "
-                f"(max {t['residual_max_px']:.1f}), schaal {t['scale']:.3f}, rotatie {t['rotation_deg']:.1f}°, "
+    loo = (f"LOO-fout {t['loo_mean_px']:.1f} px gem (max {t['loo_max_px']:.1f}) · "
+           if t.get("loo_mean_px") is not None else "LOO-fout n.v.t. (te weinig punten) · ")
+    md += [line(f"\n**Transform** ({t['kind']}, {t.get('selection', 'manual')}): {loo}"
+                f"fit-residu {t['residual_mean_px']:.1f} px gem (max {t['residual_max_px']:.1f}), "
+                f"schaal {t['scale']:.3f}, rotatie {t['rotation_deg']:.1f}°, "
                 f"as-hoek {t['axis_angle_deg']:.1f}° · {t['n_points']} punten")]
-    md += [line(f"**ROI** {r['roi_mm2']:.1f} mm² · {r['roi_covered_by_print_pct']}% valt binnen de immuno-afdruk")]
+    if r.get("registration_check", {}).get("warning"):
+        md += [line("**⚠ Registratiefout is vergelijkbaar met de poriënafstand** — gematchte paren "
+                    "kunnen een buur-porie zijn; voeg ankerpunten toe.")]
+    fr = r.get("fair_region") or {}
+    md += [line(f"**AOI** {r['roi_mm2']:.1f} mm² · **eerlijk gebied** (AOI met immuno-signaal) "
+                f"{fr.get('mm2', float('nan')):.1f} mm² ({r['roi_covered_by_print_pct']}% van de AOI)")]
     md += [line("\n## 1 · Telling")]
-    md += [line(f"- volledige ROI: OCT **{r['counts_full_roi']['oct']}** · immuno **{r['counts_full_roi']['imm']}**")]
+    md += [line(f"- AOI: OCT **{r['counts_full_roi']['oct']}** · immuno **{r['counts_full_roi']['imm']}**")]
     md += [line(f"- eerlijk gebied: OCT **{r['counts_fair_region']['oct']}** · immuno **{r['counts_fair_region']['imm']}**")]
-    md += [line(f"- dichtheid: OCT {r['density_per_mm2']['oct']} /mm² · immuno {r['density_per_mm2']['imm']} /mm²")]
+    md += [line(f"- dichtheid AOI: OCT {r['density_per_mm2']['oct']} /mm² · immuno {r['density_per_mm2']['imm']} /mm²")]
+    dfr = r.get("density_fair_per_mm2")
+    if dfr:
+        md += [line(f"- dichtheid eerlijk gebied: OCT {dfr['oct']} /mm² · immuno {dfr['imm']} /mm²")]
     md += [line("\n## 2 · Matching (eerlijk gebied)")]
     fm = r["matching_fair_region"]
     md += [line(f"- gedeeld **{fm['shared']}** · alleen-OCT **{fm['oct_only']}** · alleen-immuno **{fm['imm_only']}**")]
-    md += [line(f"- match-straal {r['match_radius_px']} px; gevoeligheid: "
-                + ", ".join(f"{k}: {v['shared']}" for k, v in r['match_radius_sensitivity'].items()))]
+    md += [line(f"- match-straal {r['match_radius_px']} px; gevoeligheid (straal: gedeeld / verwacht door toeval): "
+                + ", ".join(f"{v.get('radius_px', k)} px: {v['shared']} / {v.get('expected_chance_shared', '—')}"
+                            for k, v in r['match_radius_sensitivity'].items()))]
+    rs = r.get("match_radius_selection") or {}
+    if rs.get("mode") == "auto":
+        md += [line(f"- straal automatisch gekozen (meeste gedeeld boven toeval): {rs.get('chosen_px')} px "
+                    f"= {rs.get('chosen_x_spacing')}× poriënafstand (vaste formule: {rs.get('fixed_formula_px')} px)")]
+    mc = r.get("match_chance") or {}
+    if mc.get("chance_frac") is not None:
+        md += [line(f"- toevalsbaseline (OCT {mc['shift_px']} px verschoven, {mc['n_shifts']} richtingen): "
+                    f"{100 * mc['chance_frac']:.0f}% matcht door toeval vs {100 * mc['real_frac']:.0f}% echt → "
+                    f"≈{mc['expected_chance_shared']:.0f} van de {fm['shared']} gedeelde poriën door toeval, "
+                    f"≈{mc['excess_shared']:.0f} erboven")]
     pa = r["matched_pair_agreement_um"]
     md += [line(f"- positie-overeenkomst gematchte paren: {fmt(pa)} µm")]
     md += [line("\n## 3 · Interporie-afstand (nearest-neighbour, µm)")]
-    md += [line(f"- alle ROI-poriën OCT (beste schatting): {fmt(ipd['all_oct'])}")]
-    md += [line(f"- alle ROI-poriën immuno: {fmt(ipd['all_imm'])}")]
-    md += [line(f"- gematchte poriën OCT: {fmt(ipd['matched_oct'])} · immuno: {fmt(ipd['matched_imm'])}")]
+    fip = r.get("interpore_distance_fair_um") or {}
+    ex = fip.get("n_excluded_edge", {})
+    md += [line(f"- **OCT, alle poriën eerlijk gebied (beste schatting): {fmt(fip.get('oct'))}** "
+                f"(rand-correctie: {ex.get('oct', '—')} weggelaten)")]
+    md += [line(f"- immuno, alle poriën eerlijk gebied: {fmt(fip.get('imm'))} (rand-correctie: {ex.get('imm', '—')} weggelaten)")]
+    md += [line("- context (zonder rand-correctie / gematchte subset is naar boven vertekend):")]
+    md += [line(f"  - alle AOI-poriën OCT: {fmt(ipd['all_oct'])} · immuno: {fmt(ipd['all_imm'])}")]
+    md += [line(f"  - gematchte poriën OCT: {fmt(ipd['matched_oct'])} · immuno: {fmt(ipd['matched_imm'])}")]
     md += [line("\n_Bestanden: overlay.png · analysis.png · matched_pairs.csv · results.json_")]
     open(os.path.join(out_dir, "RESULTS.md"), "w", encoding="utf-8").writelines(md)

@@ -24,6 +24,16 @@ def _parse_mm(s):
     return float(a), float(b)
 
 
+def _parse_radius(s):
+    s = str(s).strip().lower()
+    if s in ("auto", "fixed"):
+        return s
+    try:
+        return float(s)
+    except ValueError:
+        raise SystemExit(f"--match-radius must be auto, fixed or a number (px), got {s!r}")
+
+
 def cmd_detect(args):
     os.makedirs(args.out, exist_ok=True)
     oct_bgr = cv2.imread(args.oct)
@@ -112,15 +122,43 @@ def cmd_analyze(args):
                 transform_kind=args.transform, match_frac=args.match_frac,
                 match_margin_k=args.match_margin_k, refine_with_pores=args.refine_pores,
                 imm_points_path=args.imm_points, match_method=args.match_method,
-                match_thresh=args.match_thresh)
+                match_thresh=args.match_thresh, signal_frac=args.imm_signal_frac,
+                radius_mode=_parse_radius(args.match_radius))
     t = res["transform"]
-    print(f"transform {t['kind']}: residual {t['residual_mean_px']:.1f}px mean "
-          f"(max {t['residual_max_px']:.1f}), scale {t['scale']:.3f}, rot {t['rotation_deg']:.1f}")
-    print(f"counts full ROI  OCT={res['counts_full_roi']['oct']} IMM={res['counts_full_roi']['imm']}")
+    loo = (f"LOO error {t['loo_mean_px']:.1f}px mean (max {t['loo_max_px']:.1f}), "
+           if t.get("loo_mean_px") is not None else "LOO error n/a (too few anchors), ")
+    print(f"transform {t['kind']} ({t.get('selection')}): {loo}fit residual {t['residual_mean_px']:.1f}px, "
+          f"scale {t['scale']:.3f}, rot {t['rotation_deg']:.1f}")
+    for c in t.get("comparison", []):
+        print(f"  {c['kind']:<10} fit {c['fit_mean_px']}  LOO mean {c['loo_mean_px']}  max {c['loo_max_px']}"
+              f"{'  <- chosen' if c.get('chosen') else ''}")
+    rc = res.get("registration_check") or {}
+    if rc.get("warning"):
+        print(f"WARNING: LOO max {rc['loo_max_px']}px > {rc['limit_frac']} x immuno pore spacing "
+              f"({rc['imm_pore_spacing_px']}px) - matches may pair the wrong neighbour; add anchors")
+    fr = res["fair_region"]
+    print(f"AOI {res['roi_mm2']:.1f} mm2 · fair region (AOI with immuno signal) {fr['mm2']:.1f} mm2 "
+          f"({fr['pct_of_aoi']}%)")
+    print(f"counts AOI          OCT={res['counts_full_roi']['oct']} IMM={res['counts_full_roi']['imm']}")
+    print(f"counts fair region  OCT={res['counts_fair_region']['oct']} IMM={res['counts_fair_region']['imm']}")
     fm = res["matching_fair_region"]
-    print(f"fair region: shared={fm['shared']} oct-only={fm['oct_only']} imm-only={fm['imm_only']}")
-    mo = res["interpore_distance_um"]["matched_oct"]
-    print(f"inter-pore distance matched pores (OCT): median={mo['median']:.0f} um")
+    print(f"matching fair region: shared={fm['shared']} oct-only={fm['oct_only']} imm-only={fm['imm_only']}")
+    mc = res.get("match_chance") or {}
+    if mc.get("chance_frac") is not None:
+        print(f"chance baseline: {100 * mc['chance_frac']:.0f}% of shifted OCT pores still match vs "
+              f"{100 * mc['real_frac']:.0f}% real -> ~{mc['expected_chance_shared']:.0f} of {fm['shared']} "
+              f"shared expected by chance, ~{mc['excess_shared']:.0f} above")
+    rs = res.get("match_radius_selection") or {}
+    print(f"match radius {res['match_radius_px']} px ({rs.get('mode')}; fixed formula {rs.get('fixed_formula_px')} px)")
+    for v in res["match_radius_sensitivity"].values():
+        print(f"  radius {v['radius_px']:>5} px{' (used)' if v['used'] else '       '}: shared {v['shared']:>4}  "
+              f"by chance {v.get('expected_chance_shared', '-')}  above {v.get('excess_shared', '-')}")
+    fip = res.get("interpore_distance_fair_um") or {}
+    for key, name in (("oct", "OCT (best estimate)"), ("imm", "immuno")):
+        d = fip.get(key)
+        if d:
+            print(f"inter-pore distance, fair region, {name}: median={d['median']:.0f} um "
+                  f"(n={d['n']}, {fip['n_excluded_edge'][key]} excluded at edge)")
     print(f"wrote report.html + RESULTS.md, results.json, analysis.png, overlay.png, matched_pairs.csv in {args.out}")
     print(f"open the report:  {res.get('report_html')}")
 
@@ -167,8 +205,12 @@ def main(argv=None):
     a.add_argument("--out", required=True)
     a.add_argument("--points", required=True, help="points.json exported by the picker")
     a.add_argument("--oct-mm", default="10x10", help="physical size of the OCT image, e.g. 10x10")
-    a.add_argument("--transform", default="affine", choices=["affine", "similarity", "tps"])
-    a.add_argument("--match-frac", type=float, default=0.45, help="match radius as fraction of pore spacing")
+    a.add_argument("--transform", default="auto", choices=["auto", "similarity", "affine", "tps"],
+                   help="auto = lowest leave-one-out anchor error (simpler type wins within 0.5 px)")
+    a.add_argument("--match-radius", default="auto",
+                   help="auto = radius with most shared pores above chance (default); fixed = "
+                        "--match-frac x spacing + --match-margin-k x region radius; or a number in immuno px")
+    a.add_argument("--match-frac", type=float, default=0.45, help="fixed radius: fraction of pore spacing")
     a.add_argument("--match-margin-k", type=float, default=0.5,
                    help="extra match radius = k x median immuno pore-region radius (WI-4 halo margin)")
     a.add_argument("--refine-pores", action="store_true",
@@ -179,6 +221,8 @@ def main(argv=None):
                    help="mutual-nn (position + halo margin) or matlab (normalised position+area, OCT_FM)")
     a.add_argument("--match-thresh", type=float, default=0.1,
                    help="matlab matching: combined normalised-distance threshold (OCT_FM default 0.1)")
+    a.add_argument("--imm-signal-frac", type=float, default=A.SIGNAL_FRAC,
+                   help="fair region = AOI where blurred immuno > bg + frac x (print - bg); default 0.25")
     a.set_defaults(func=cmd_analyze)
 
     g = sub.add_parser("gui", help="launch the desktop app (select images, pick points, save)")

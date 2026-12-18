@@ -29,7 +29,11 @@ Ridge-periode (radiaal powerspectrum): OCT ~64 px, immuno ~34 px → schaal ~0,5
 Dit ontmaskerde een eerdere foute aanname (schaal ~1,0 door een te kleine FFT-patch).
 
 ## Kwaliteitsmaat
-Het **landmark-residu** (px → µm) is de primaire maat, niet oriëntatie-overeenkomst.
+De **leave-one-out-fout** (LOO, px → µm) is de primaire maat (sinds 2026-12-18): per ankerpunt
+de transform zonder dat punt fitten en de afwijking op dat punt meten. Het fit-residu onderschat
+de fout (out5: affien 4,1 px fit vs 9,5 px LOO; TPS altijd 0). `--transform auto` kiest het type
+met de laagste LOO; binnen 0,5 px wint het eenvoudigste (similarity < affien < TPS). Het rapport
+waarschuwt als de grootste LOO-fout > 0,5 × de immuno-poriënafstand is.
 Onder ~½ poriën-afstand is prima voor matching.
 
 Zie ook [[landmark-picker]] en [[analysis-metrics]].
