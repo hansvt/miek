@@ -577,6 +577,19 @@ class App:
         tk.Button(dc, text="↻ her-detecteer", command=self.redetect_imm).pack(side="left", padx=10)
         self.det_info = tk.Label(dc, text="", fg="#9cf", bg="#111"); self.det_info.pack(side="left")
 
+        oc = tk.Frame(f, bg="#111"); oc.pack(fill="x", padx=6, pady=2)
+        tk.Label(oc, text="OCT-detectie:", fg="#ccc", bg="#111").pack(side="left")
+        self.oct_tophat = tk.StringVar(value="auto")    # auto = derived from the ridge period
+        self.oct_mindist = tk.StringVar(value="auto")
+        self.oct_thr = tk.StringVar(value="auto")       # auto = knee of the count curve
+        for lbl, var in [("top-hat px", self.oct_tophat), ("min-afstand px", self.oct_mindist),
+                         ("drempel", self.oct_thr)]:
+            tk.Label(oc, text=lbl, fg="#ccc", bg="#111").pack(side="left", padx=(8, 1))
+            tk.Entry(oc, textvariable=var, width=6).pack(side="left")
+        tk.Label(oc, text="(auto = uit de ridge-periode / knik)", fg="#888", bg="#111").pack(side="left", padx=4)
+        tk.Button(oc, text="↻ her-detecteer OCT", command=self.redetect_oct).pack(side="left", padx=10)
+        self.oct_info = tk.Label(oc, text="", fg="#9cf", bg="#111"); self.oct_info.pack(side="left")
+
         dc2 = tk.Frame(f, bg="#111"); dc2.pack(fill="x", padx=6, pady=2)
         tk.Label(dc2, text="Extra beperking binnen het gebied (optioneel):", fg="#ccc", bg="#111").pack(side="left")
         self.bRect = tk.Button(dc2, text="▭ rechthoek", command=lambda: self.toggle_region("rect")); self.bRect.pack(side="left")
@@ -634,9 +647,7 @@ class App:
         if self.transform is None:
             return
         if self.det_o is None:                       # detect OCT pores once (this is step 3)
-            self.status.config(text="OCT-poriën detecteren…"); self.root.update()
-            self.det_o = D.detect(self.oct_bgr, mode="oct")
-            self.p3_oct.set_image(self._display(self.det_o))
+            self._detect_oct(reset_view=True)
         elif self.p3_oct.img is None:
             self.p3_oct.set_image(self._display(self.det_o))
         if self.det_i is None:                       # detect immuno within the AOI
@@ -679,6 +690,38 @@ class App:
                                   f"top-hat {len(self.det_i_top['points'])} · primair: {self.imm_primary}")
         self.status.config(text=f"OCT {len(self.det_o['points'])} poriën · immuno {len(self.det_i['points'])} "
                                 f"poriën in het overeenkomende gebied.")
+
+    def _oct_value(self, var, cast):
+        v = var.get().strip().lower()
+        if v in ("", "auto"):
+            return None
+        try:
+            return cast(float(v))
+        except ValueError:
+            raise ValueError(f"'{var.get()}' is geen getal of 'auto'")
+
+    def _detect_oct(self, reset_view=False):
+        try:
+            th, md = self._oct_value(self.oct_tophat, int), self._oct_value(self.oct_mindist, int)
+            thr = self._oct_value(self.oct_thr, float)
+        except ValueError as e:
+            messagebox.showerror("porepair", f"OCT-detectie: {e}.")
+            return
+        self.status.config(text="OCT-poriën detecteren (ridge-periode meten)…"); self.root.update()
+        self.det_o = D.detect(self.oct_bgr, mode="oct", tophat=th, min_dist=md, thr=thr)
+        st = self.det_o["settings"]
+        rp = f"ridge-periode {st['ridge_period_px']:.0f} px → " if st.get("ridge_period_px") else ""
+        self.oct_info.config(text=f"{len(self.det_o['points'])} poriën · {rp}top-hat {st['tophat']}, "
+                                  f"min-afstand {st['min_dist']}, drempel {st['thr']:.0f}")
+        disp = self._display(self.det_o)
+        self.p3_oct.set_image(disp) if reset_view or self.p3_oct.img is None else self.p3_oct.update_image(disp)
+        if self.det_i is not None:
+            self.status.config(text=f"OCT {len(self.det_o['points'])} poriën · immuno "
+                                    f"{len(self.det_i['points'])} poriën in het overeenkomende gebied.")
+
+    def redetect_oct(self):
+        if self.oct_bgr is not None:
+            self._detect_oct(reset_view=False)
 
     def redetect_imm(self):
         self._detect_imm(reset_view=False)
@@ -823,7 +866,8 @@ class App:
         json.dump({"oct": os.path.abspath(self.oct_path), "imm": os.path.abspath(self.imm_path),
                    "imm_detect": self.imm_primary, "imm_region_n": len(reg["points"]),
                    "imm_tophat_n": len(top["points"]), "imm_rejected": reasons,
-                   "imm_region_mask": mask is not None, "imm_params": reg["params"]},
+                   "imm_region_mask": mask is not None, "imm_params": reg["params"],
+                   "oct_thr": self.det_o["thr"], "oct_settings": self.det_o.get("settings")},
                   open(os.path.join(out, "meta.json"), "w"), indent=2)
         pts_path = os.path.join(out, "points.json")
         json.dump({"oct_image": os.path.basename(self.oct_path),
@@ -836,6 +880,7 @@ class App:
         try:
             from . import imm_curator
             imm_curator.build(out, os.path.basename(self.imm_path))
+            imm_curator.build_annotator(out)
         except Exception:
             pass
         try:

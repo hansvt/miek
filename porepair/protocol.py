@@ -66,10 +66,20 @@ def build(out_dir, results, meta):
             f"({idet.get('detector','region')} was the primary detector).")
 
     doc.add_heading("OCT pore detection", level=2)
+    od = r.get("oct_detection") or {}
+    if od.get("ridge_period_px") and "ridge" in str(od.get("tophat_source")):
+        scale_txt = (f" The detector's length scales were derived from the image itself: the ridge "
+                     f"period, measured as the peak of the frequency-weighted radial power spectrum "
+                     f"of windowed tiles inside the valid tissue, was {od['ridge_period_px']:.1f} px; "
+                     f"the top-hat radius was set to 0.15 and the minimum distance between pores to "
+                     f"0.24 times this period ({od.get('tophat')} and {od.get('min_dist')} px).")
+    else:
+        scale_txt = (f" A top-hat radius of {od.get('tophat', 9)} px and a minimum distance between "
+                     f"pores of {od.get('min_dist', 14)} px were used.")
     _p(doc, "OCT pores (bright dots) were detected with a white top-hat followed by local-maxima "
             "detection, with the threshold set adaptively at the knee of the peak-count-versus-"
             "threshold curve. Detection was restricted to valid tissue (excluding the black "
-            "scan-artefact bands).")
+            "scan-artefact bands)." + scale_txt)
 
     doc.add_heading("Registration", level=2)
     reg = (f" A second, local refinement then used matched pore correspondences "

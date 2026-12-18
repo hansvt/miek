@@ -22,7 +22,7 @@ sys.path.insert(0, ROOT)
 from porepair import analyze as A                      # noqa: E402
 from porepair.transform import loo_errors as loo      # noqa: E402
 
-INPUTS = ("meta.json", "points.json", "*.npy")
+INPUTS = ("meta.json", "points.json", "*.npy", "imm_region_mask.png", "imm_optimized.png")
 
 
 def get(d, path):

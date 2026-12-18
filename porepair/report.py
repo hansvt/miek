@@ -273,6 +273,94 @@ Verworpen artefacten: {rej_txt}. Details: <code>imm_rejected.csv</code>.</p>
 <div class="cols">{figs}</div>"""
 
 
+def _load_json(out_dir, name):
+    p = os.path.join(out_dir, name)
+    if not os.path.exists(p):
+        return None
+    import json
+    with open(p) as f:
+        return json.load(f)
+
+
+def _fig_sweep(out_dir, sw):
+    """Pore count (and F1 when scored) versus threshold multiplier, one line per pore diameter."""
+    rows = sw.get("rows") or []
+    if not rows:
+        return None
+    has_f1 = any(k.get("f1") is not None for k in rows)
+    fig, path = _fig(os.path.join(out_dir, "fig_sweep.png"), 9.0 if has_f1 else 5.6, 3.2)
+    axes = [fig.add_subplot(1, 2 if has_f1 else 1, i + 1) for i in range(2 if has_f1 else 1)]
+    key = "n_fair" if sw.get("has_fair_region") else "n_region"
+    shades = ["#9ecae1", "#3182bd", "#08306b", "#6baed6"]
+    for i, f in enumerate(sorted({k["diam_factor"] for k in rows})):
+        sub = sorted((k for k in rows if k["diam_factor"] == f), key=lambda k: k["thr_mult"])
+        lab = f"poriediameter {sub[0]['pore_diam_px']:.0f} px"
+        axes[0].plot([k["thr_mult"] for k in sub], [k[key] for k in sub], "o-", ms=3,
+                     color=shades[i % 4], label=lab)
+        if has_f1:
+            axes[1].plot([k["thr_mult"] for k in sub], [k["f1"] for k in sub], "o-", ms=3,
+                         color=shades[i % 4], label=lab)
+    used = next((k for k in rows if k.get("used")), None)
+    if used:
+        axes[0].plot(used["thr_mult"], used[key], "o", ms=9, mfc="none", mec="#e0218a", mew=1.5)
+        if has_f1:
+            axes[1].plot(used["thr_mult"], used["f1"], "o", ms=9, mfc="none", mec="#e0218a", mew=1.5)
+    axes[0].set_ylabel("immuno-poriën" + (" (eerlijk gebied)" if key == "n_fair" else " (detectiegebied)"))
+    if has_f1:
+        axes[1].set_ylabel("F1 t.o.v. grondwaarheid"); axes[1].set_ylim(0, 1)
+    for ax in axes:
+        ax.set_xlabel("drempel-vermenigvuldiger")
+        ax.spines[["top", "right"]].set_visible(False)
+    axes[-1].legend(fontsize=7, frameon=False)
+    _finish(fig, path); return path
+
+
+def _detection_quality_section(out_dir, img):
+    """Stage 5 — detection scored against the hand annotation, and its sensitivity to settings."""
+    sc = _load_json(out_dir, "detection_score.json")
+    sw = _load_json(out_dir, "detection_sweep.json")
+    if not sc and not sw:
+        return ""
+    pct = lambda v: "—" if v is None else f"{100 * v:.0f}%"
+    parts = ["<h2>Detectiegevoeligheid (immuno)</h2>"]
+    if sc:
+        P = sc["pooled"]
+        rows = "".join(
+            f"<tr><td class='l'>patch {i + 1} ({p['rect'][2] - p['rect'][0]:.0f}×{p['rect'][3] - p['rect'][1]:.0f} px)</td>"
+            f"<td>{p['n_gt']}</td><td>{p['n_det']}</td><td>{p['tp']}</td><td>{p['fp']}</td><td>{p['fn']}</td>"
+            f"<td>{pct(p['precision'])}</td><td>{pct(p['recall'])}</td><td>{p['f1'] if p['f1'] is not None else '—'}</td></tr>"
+            for i, p in enumerate(sc["patches"]))
+        rows += (f"<tr class='chosen'><td class='l'><b>totaal</b></td><td>{P['n_gt']}</td><td>{P['n_det']}</td>"
+                 f"<td>{P['tp']}</td><td>{P['fp']}</td><td>{P['fn']}</td><td><b>{pct(P['precision'])}</b></td>"
+                 f"<td><b>{pct(P['recall'])}</b></td><td><b>{P['f1'] if P['f1'] is not None else '—'}</b></td></tr>")
+        ratio = P.get("count_ratio")
+        ratio_txt = (f" De detector telt in de patches <b>{100 * ratio:.0f}%</b> van het handmatig getelde aantal."
+                     if ratio is not None else "")
+        parts.append(f"""<p>De immuno-detectie (<code>{sc['detections']}</code>, drempel ×{sc.get('thr_mult', '?')},
+poriediameter {sc.get('pore_diam_px', '?')} px) is vergeleken met een handmatige annotatie
+(<code>{sc['gt']}</code>): in elke patch is elke porie aangeklikt{' zonder de detecties te zien' if sc.get('gt_blind', True) else ' — <b>let op</b>: de detecties waren tijdens het annoteren zichtbaar, wat de annotatie richting de detector kan sturen'}. Een
+detectie telt als treffer als ze binnen {sc['tol_px']} px (½ poriediameter) van een geannoteerde porie
+ligt, één-op-één. <b>Precisie</b> = deel van de detecties dat een echte porie is; <b>recall</b> = deel van
+de echte poriën dat gevonden is.{ratio_txt}</p>
+<table><tr><th class="l">Patch</th><th>hand</th><th>detector</th><th>treffers</th><th>vals pos.</th>
+<th>gemist</th><th>precisie</th><th>recall</th><th>F1</th></tr>{rows}</table>""")
+    if sw:
+        f_sw = _fig_sweep(out_dir, sw)
+        rows = sw.get("rows") or []
+        cnt = [k["n_fair"] if sw.get("has_fair_region") else k["n_region"] for k in rows]
+        best = sw.get("best_f1")
+        best_txt = (f" Hoogste F1: <b>{best['f1']}</b> bij drempel ×{best['thr_mult']} en poriediameter "
+                    f"{best['pore_diam_px']:.0f} px (gebruikt: ×{sw['base']['thr_mult']}, "
+                    f"{sw['base']['pore_diam_px']:.0f} px).") if best else ""
+        parts.append(f"""<p>Gevoeligheid voor de instellingen: de detectie is opnieuw gedraaid voor
+{len({k['thr_mult'] for k in rows})} drempels × {len({k['diam_factor'] for k in rows})} poriediameters
+(overige instellingen als gebruikt). Het aantal immuno-poriën{' in het eerlijke gebied' if sw.get('has_fair_region') else ''}
+varieert daarbij van <b>{min(cnt)}</b> tot <b>{max(cnt)}</b>.{best_txt} Omcirkeld = de gebruikte instelling.
+Details: <code>detection_sweep.csv</code>.</p>
+{img(f_sw, 'Aantal immuno-poriën' + (' en F1' if best else '') + ' per drempel en poriediameter.') if f_sw else ''}""")
+    return "\n".join(parts)
+
+
 def _wi5_section(out_dir, r, img):
     nm = r.get("numbered_maps") or {}
     matched = nm.get("matched")
@@ -288,6 +376,17 @@ def _wi5_section(out_dir, r, img):
 <code>imm_nn.csv</code>, <code>matched_nn.csv</code>; genummerde kaarten:
 <code>oct_pores_numbered.png</code>, <code>imm_pores_numbered.png</code>, <code>matched_numbered.png</code>.</p>
 {fig}"""
+
+
+def _oct_settings_text(r):
+    s = r.get("oct_detection") or {}
+    if not s:
+        return ""
+    rp = s.get("ridge_period_px")
+    src = ("afgeleid van de gemeten ridge-periode (" + f"{rp:.0f} px" + ")" if rp and
+           "ridge" in str(s.get("tophat_source")) else s.get("tophat_source", "?"))
+    return (f"OCT top-hat {s.get('tophat')} px, minimale porie-afstand {s.get('min_dist')} px — {src}"
+            + (f"; drempel {s['thr']}" if s.get("thr") is not None else "") + ".")
 
 
 def _ipd_row(label, d, bold=False):
@@ -439,9 +538,12 @@ zijn gewogen volgens Hanisch, zodat dat weglaten de afstand niet naar beneden tr
 
 {_imm_detection_section(out_dir, r, img)}
 
+{_detection_quality_section(out_dir, img)}
+
 <h2>Methode &amp; kanttekeningen</h2>
 <ul style="font-size:13px">
- <li>Detectie: white-tophat + lokale maxima (OCT grijswaarden; immuno rood kanaal, afdruk-mask).</li>
+ <li>Detectie: white-tophat + lokale maxima (OCT grijswaarden; immuno rood kanaal, afdruk-mask).
+     {_oct_settings_text(r)}</li>
  <li>Registratie: {t['n_points']} handmatige ankerpunten → {_KIND_NL.get(t['kind'], t['kind'])} transform (OCT→immuno){', automatisch gekozen op laagste leave-one-out-fout' if t.get('selection') == 'auto' else ''}.</li>
  <li>Fysieke maten uit de OCT-kalibratie ({cal['oct_mm'][0]:.0f}×{cal['oct_mm'][1]:.0f} mm).</li>
  <li>Het OCT/immuno-telverschil is deels detectiegevoeligheid (immuno-signaal is dimmer/onvollediger);

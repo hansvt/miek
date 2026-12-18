@@ -49,6 +49,8 @@ in beide beelden overeenkomt.
   klik **↻ her-detecteer**. Herhaal tot de poriën goed gemarkeerd staan (verschilt per beeld).
 - **(optioneel) extra beperking** — teken een **▭ rechthoek** of **⬠ polygoon** bovenop het
   overeenkomende gebied als je nog specifieker wilt selecteren; **✕ wissen** reset.
+- **OCT-detectie**: top-hat, min-afstand en drempel staan op `auto` (afgeleid van de gemeten
+  ridge-periode, die naast de knop wordt getoond); vul een getal in en klik **↻ her-detecteer OCT** om te overschrijven.
 - Stel **match-straal** (standaard **auto**: de straal met de meeste gedeelde poriën *boven toeval*;
   `vast` = oude formule met **halo k**; of een getal in px), **poriën-verfijning** en
   **match-methode** (mutual-nn/matlab) in.
@@ -61,6 +63,17 @@ weg / voeg toe (de knop wisselt de modus) → **exporteer** → `curated_points.
 python -m porepair analyze --out OUT --points OUT\points.json --imm-points OUT\curated_points.json --oct-mm 10x10
 ```
 
+### Hoe goed is de immuno-detectie? (grondwaarheid)
+Open **`imm_annotate.html`** uit de outputmap → **▭ nieuwe patch** (twee hoeken klikken) → klik
+**elke** porie in de patch (klik op een markering = weghalen). De auto-detecties zijn standaard
+verborgen, zodat je annotatie niet door de detector wordt gestuurd. Doe 1–2 patches van ~50–100
+poriën (één in een helder deel, één in een dimmer deel) → **exporteer** → `gt_points.json`. Dan:
+```bash
+python -m porepair score --out OUT --gt OUT\gt_points.json   # precisie / recall / F1 per patch
+python -m porepair sweep --out OUT --gt OUT\gt_points.json   # telling + F1 per drempel × poriediameter (~1 min)
+```
+Beide voegen een sectie **Detectiegevoeligheid** aan `report.html` toe.
+
 ---
 
 ## 2. Alternatief: de command-line (zonder GUI)
@@ -70,7 +83,8 @@ python -m porepair detect  --oct images\oct.jpg --imm images\immuno.jpg --out ou
 python -m porepair analyze --out out --points points.json --oct-mm 10x10
 ```
 Handige extra commando's: `python -m porepair view --out out` (overlay-viewer herbouwen),
-`python -m porepair curate --out out` (curator herbouwen).
+`python -m porepair curate --out out` (curator herbouwen), `python -m porepair annotate --out out`
+(annotatiepagina herbouwen), `score` / `sweep` (zie hierboven).
 
 Belangrijkste opties — `detect`: `--imm-detect region|tophat`, `--imm-region`, `--merged-blobs split|reject`,
 `--imm-circularity/--imm-min-area-frac/--imm-max-area-frac`. `analyze`: `--transform auto|similarity|affine|tps` (default auto),
@@ -83,6 +97,9 @@ Belangrijkste opties — `detect`: `--imm-detect region|tophat`, `--imm-region`,
   registratie, immuno-annotatie.
 - **`overlay_viewer.html`** — interactieve overlay (zoom/roteren, cross-fade OCT↔immuno).
 - **`imm_curator.html`** — handmatige poriën-curatie.
+- **`imm_annotate.html`** — grondwaarheid annoteren in patches (voor `score` / `sweep`).
+- **`fair_region_mask.png`** — het eerlijke gebied (immuno-frame); `detection_score.json`,
+  `detection_sweep.json/.csv`, `fig_sweep.png` na `score` / `sweep`.
 - **`results.xlsx`** — alle cijfers per blad · **`protocol.docx`** — methodenbeschrijving.
 - Controlebeelden: `imm_optimized.png`, `imm_rejected.png` (behouden vs. verworpen),
   `analysis.png`, `overlay.png` / `overlay_aoi.png`, genummerde kaarten, NN-tabellen (`*_nn.csv`).

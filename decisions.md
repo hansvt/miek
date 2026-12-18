@@ -1,5 +1,13 @@
 # Decisions (newest first)
 
+## 2026-12-18 — OCT-detectie schaalt mee met de ridge-periode
+**Besluit:** OCT top-hat en minimale porie-afstand worden standaard afgeleid van de gemeten
+ridge-periode (0,15 / 0,24 × periode) i.p.v. vast 9 / 14 px; handmatige waarden gaan voor.
+**Waarom:** de vaste waarden horen bij één beeldschaal. Hetzelfde OCT-beeld 0,5–2× geschaald gaf
+met vaste waarden 371–914 poriën, met afgeleide waarden 547–609. De fracties zijn gekalibreerd op
+2lindex (periode 60 px → precies de oude 9 / 14 px), dus out5 verandert niet. Bij een nieuwe
+dataset: controleer de getoonde ridge-periode (≈ 0,4–0,6 mm is plausibel voor een vingertop).
+
 ## 2026-12-18 — Match-straal = meeste gedeelde poriën boven toeval
 **Besluit:** de match-straal wordt standaard **automatisch** gekozen (`--match-radius auto`): matching
 plus toevalsbaseline (OCT 3× de poriënafstand verschoven, 8 richtingen) voor stralen 0,10–1,00× de

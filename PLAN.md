@@ -207,6 +207,25 @@ is in the context table with its caveat.
 **Done when:** score and sweep run on out5 with your annotation; the report shows F1 and the
 count sensitivity; defaults are revisited based on the sweep (decision logged).
 
+> **STATUS: TOOLING DONE (2026-12-18) — waiting for your annotation.** Annotation is a separate
+> page, `imm_annotate.html` (built by `detect`, the app's save and `porepair annotate`), not a
+> curator mode: two clicks set a patch, then click every pore in it. Auto-detections are hidden by
+> default (blind; the export records `auto_detections_shown`), background toggles between the
+> plain CLAHE red channel and the detector's optimised image. Curator and annotator share one
+> viewer (fixes the curator's broken ⟳90 button). `porepair/detscore.py`: `score` (Hungarian
+> one-to-one, tolerance 0.5 × pore diameter; detections up to the tolerance outside a patch may
+> match, FP only inside) and `sweep` (thr_mult 0.8–1.6 + used × pore diameter 0.75/1/1.25 × used,
+> on the region's bounding box: identical points, ~4 s per setting). `analyze` now saves
+> `fair_region_mask.png`, so the sweep counts in the fair region. Report section "Detectie-
+> gevoeligheid" (score table + sweep figure); score/sweep rebuild the report. 11 new tests (57).
+> OCT scoring not built (optional item; add if you annotate an OCT patch).
+> **out5 sweep (no ground truth yet):** fair-region immuno count ranges **165–390** over the grid
+> (used setting ×1.3, 15 px → 233). Pore diameter moves the count more than the threshold does.
+> The count is therefore strongly setting-dependent; the annotation decides which setting is right.
+> **Your step:** open `out5/imm_annotate.html` (or rebuild: `python -m porepair annotate --out out5`),
+> annotate 1–2 patches, export `gt_points.json` into out5, then tell me — I run `score` + `sweep`
+> and revisit the defaults.
+
 ## Stage 6 — OCT detection, scale-relative (before using other datasets)
 - Estimate OCT ridge period (FFT of the enhanced image; `work/` has a prototype) and derive
   `tophat` and `min_dist` from it instead of fixed 9 / 14 px. Fixed values stay as overrides.
@@ -214,6 +233,26 @@ count sensitivity; defaults are revisited based on the sweep (decision logged).
 
 **Done when:** on out5 the derived values land near 9 / 14 px and the OCT count stays within a
 few % of 547; scored against an OCT patch if Stage 5 has one.
+
+> **STATUS: DONE (2026-12-18).** There was no ridge-period prototype in `work/` (its FFT code is
+> for registration), so `detect.estimate_ridge_period` is new: half-overlapping 256 px tiles
+> inside the OCT tissue mask, Hann window, 4× zero-padding, summed power spectrum, radial profile
+> × frequency (undoes the 1/f fall-off), strongest peak between 6 px and tile/3 (retries with a
+> bigger tile when the peak sits at that edge), sub-bin parabolic refinement. `oct_settings`
+> derives top-hat = 0.15 × period and min-dist = 0.24 × period; explicit values win; fixed 9 / 14
+> if no period is found. The two fractions are **calibrated on out5** (period 60.1 px → 9 / 14),
+> so on out5 nothing changes by construction (547 OCT pores); the gain is on other scales.
+> **Scale test** (out5 OCT resized 0.5–2×; count should stay ~constant): derived settings give
+> **547–609** pores, fixed 9 / 14 give **371–914**. The period follows the scale within ~10 %.
+> **Also fixed:** the adaptive threshold took its "initial steepness" from the first two steps;
+> on an upscaled image those are flat (count capped by min-dist) and the knee landed near the top
+> (2×: 9 pores). Leading flat steps are now skipped; unchanged on out5 (OCT 547, immuno top-hat
+> 652 — verified against the committed code). Settings travel in meta `oct_settings` → results
+> `oct_detection` → report method list, protocol, Excel Config. CLI `--oct-tophat` / `--min-dist`
+> default to auto. App step 3 has an OCT row (top-hat / min-afstand / drempel, `auto` or a number,
+> ↻ her-detecteer OCT, shows the period and values used). 9 new tests.
+> Not done: scoring against an OCT patch (needs an expert OCT annotation; the annotation page is
+> immuno-only for now).
 
 ---
 

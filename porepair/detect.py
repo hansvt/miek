@@ -37,9 +37,12 @@ def adaptive_threshold(th, valid, min_dist, n=16, flat_frac=0.30):
     drops = np.maximum(-np.diff(counts), 0.0)      # per-step decrease
     if drops.max() <= 0:
         return float(lo)
-    ref = drops[:2].max()                          # initial steepness
+    # skip leading flat steps: at low thresholds the count can be capped by min_dist (seen on
+    # upscaled images), which would make the "initial steepness" look tiny
+    s = next((i for i in range(len(drops)) if drops[i] >= 0.1 * drops.max()), 0)
+    ref = drops[s:s + 2].max()                     # initial steepness
     thr_drop = flat_frac * ref
-    idx = next((i for i in range(1, len(drops)) if drops[i] < thr_drop), int(np.argmin(drops)))
+    idx = next((i for i in range(s + 1, len(drops)) if drops[i] < thr_drop), int(np.argmin(drops)))
     return float(ts[idx])
 
 
@@ -66,13 +69,92 @@ def _valid_print(chan, blur_sigma=25, pct=85, close=41, erode=6):
     return cv2.erode(v, np.ones((erode, erode), np.uint8))
 
 
+def estimate_ridge_period(gray, valid, tile=256, pad=4, min_valid=0.9, min_period=6.0):
+    """Ridge period (px) from the averaged power spectrum of windowed tiles inside `valid`.
+
+    Tiles (half-overlapping, >= `min_valid` inside the mask) are Hann-windowed, zero-padded
+    `pad`x for a finer frequency grid and their power spectra summed. The radial profile is
+    multiplied by the frequency (undoes the ~1/f fall-off of natural images) and the strongest
+    peak between `min_period` and tile/3 px is the ridge period. Returns a dict (period_px,
+    n_tiles, prominence = peak / median of the search band) or None when no tile fits."""
+    g = enhance(gray).astype(np.float32)
+    H, W = g.shape
+    t = int(min(tile, H, W))
+    if t < 64:
+        return None
+    win = np.outer(np.hanning(t), np.hanning(t)).astype(np.float32)
+    N = t * pad
+    acc = np.zeros((N, N), np.float64)
+    n = 0
+    step = t // 2
+    for y in range(0, H - t + 1, step):
+        for x in range(0, W - t + 1, step):
+            if valid[y:y + t, x:x + t].mean() < min_valid:
+                continue
+            a = g[y:y + t, x:x + t]
+            acc += np.abs(np.fft.fft2((a - a.mean()) * win, s=(N, N))) ** 2
+            n += 1
+    if n == 0:
+        return None if min_valid <= 0.5 else estimate_ridge_period(gray, valid, tile, pad, 0.5, min_period)
+    f = np.hypot(np.fft.fftfreq(N)[:, None], np.fft.fftfreq(N)[None, :])   # cycles / px
+    k = np.round(f * N).astype(int)
+    rad = np.bincount(k.ravel(), acc.ravel()) / np.maximum(np.bincount(k.ravel()), 1)
+    kk = np.arange(len(rad))
+    band = (kk >= N / (t / 3.0)) & (kk <= N / min_period)
+    score = rad * kk
+    i = int(kk[band][np.argmax(score[band])])
+    if i <= kk[band][0] + 1 and 2 * t <= min(H, W):            # peak at the long-period edge:
+        bigger = estimate_ridge_period(gray, valid, 2 * t, pad, min_valid, min_period)
+        if bigger:                                             # ridges wider than tile/3
+            return bigger
+    if 0 < i < len(score) - 1:                                  # parabolic sub-bin refinement
+        y0, y1, y2 = np.log(score[i - 1:i + 2])
+        den = y0 - 2 * y1 + y2
+        i = i + (0.5 * (y0 - y2) / den if den < 0 else 0.0)
+    return {"period_px": round(float(N / i), 2), "n_tiles": n,
+            "prominence": round(float(score[int(round(i))] / np.median(score[band])), 2)}
+
+
+# OCT detection settings as fractions of the ridge period, calibrated on the first dataset
+# (2lindex, period ~59 px -> top-hat 9, min-dist 14 px, the values that were fixed before)
+OCT_TOPHAT_FRAC = 0.15
+OCT_MINDIST_FRAC = 0.24
+OCT_FIXED = {"tophat": 9, "min_dist": 14}
+
+
+def oct_settings(gray, valid=None, tophat=None, min_dist=None):
+    """Top-hat radius and peak min-distance for OCT detection: derived from the ridge period
+    unless given explicitly (explicit values win; fixed 9 / 14 px if no period is found)."""
+    valid = _valid_oct(gray) if valid is None else valid
+    rp = estimate_ridge_period(gray, valid) if (tophat is None or min_dist is None) else None
+    period = rp["period_px"] if rp else None
+    out = {"ridge_period_px": period, "ridge_period_tiles": rp["n_tiles"] if rp else 0,
+           "ridge_period_prominence": rp["prominence"] if rp else None}
+    for key, frac, given in (("tophat", OCT_TOPHAT_FRAC, tophat), ("min_dist", OCT_MINDIST_FRAC, min_dist)):
+        if given is not None:
+            out[key], out[key + "_source"] = int(given), "manual"
+        elif period:
+            out[key], out[key + "_source"] = max(2, int(round(frac * period))), "ridge period"
+        else:
+            out[key], out[key + "_source"] = OCT_FIXED[key], "fixed (no ridge period found)"
+    return out
+
+
 def detect(image_bgr, mode="oct", channel="red", tophat=9, min_dist=14, thr=None):
+    """Top-hat + local-maxima pore detection. For mode="oct", tophat/min_dist=None derive them
+    from the ridge period (see `oct_settings`); the result then carries `settings`."""
+    settings = None
     if mode == "oct":
         gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY) if image_bgr.ndim == 3 else image_bgr
         valid = _valid_oct(gray)
+        if tophat is None or min_dist is None:
+            settings = oct_settings(gray, valid, tophat, min_dist)
+            tophat, min_dist = settings["tophat"], settings["min_dist"]
     elif mode == "imm":
         gray = image_bgr[:, :, CHANNELS[channel]] if image_bgr.ndim == 3 else image_bgr
         valid = _valid_print(gray)
+        tophat = 11 if tophat is None else tophat
+        min_dist = 14 if min_dist is None else min_dist
     else:
         raise ValueError(f"unknown mode {mode}")
 
@@ -87,7 +169,12 @@ def detect(image_bgr, mode="oct", channel="red", tophat=9, min_dist=14, thr=None
     counts = np.bincount(lab_a.ravel())
     areas = np.array([counts[lab_a[int(y), int(x)]] if lab_a[int(y), int(x)] > 0 else 0.0
                       for (y, x) in pts], float)
-    return dict(points=pts, valid=valid, gray=gray, tophat=th, thr=float(thr), area=areas)
+    if settings is None:
+        settings = {"tophat": int(tophat), "tophat_source": "manual",
+                    "min_dist": int(min_dist), "min_dist_source": "manual"}
+    settings["thr"] = round(float(thr), 2)
+    return dict(points=pts, valid=valid, gray=gray, tophat=th, thr=float(thr), area=areas,
+                settings=settings)
 
 
 def draw(gray, pts, color=(0, 0, 255), r=6):

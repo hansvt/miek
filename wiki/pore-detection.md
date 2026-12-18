@@ -9,6 +9,15 @@ Poriën zijn kleine heldere blobs: witte puntjes (OCT) of rode kralen (immuno).
 3. **Lokale maxima** (`peak_local_max`, `min_distance` ~12–16 px) geven één punt per porie.
 4. **Drempel** bij de **knik** van de curve *aantal pieken vs. drempel*: onder de knik
    explodeert het aantal (ruis), erboven stabiliseert het. Adaptief → generaliseert.
+   Vlakke beginstappen (aantal begrensd door `min_distance`) worden overgeslagen.
+
+## OCT: schaal uit de ridge-periode (Stage 6)
+Vaste pixelwaarden (top-hat 9, min-afstand 14 px) passen alleen bij één beeldschaal. De OCT-
+detector meet daarom eerst de **ridge-periode**: piek van het frequentie-gewogen radiale
+vermogensspectrum van tegels binnen het weefsel. Top-hat = 0,15 × periode, min-afstand = 0,24 ×
+periode (gekalibreerd op 2lindex: periode 60 px ≈ 0,58 mm → 9 / 14 px). Test: hetzelfde OCT-beeld
+0,5–2× geschaald geeft met afgeleide waarden 547–609 poriën, met vaste waarden 371–914.
+Handmatige waarden (CLI `--oct-tophat` / `--min-dist`, app stap 3) gaan altijd voor.
 
 ## Immuno: region/centroid-detectie (WI-1)
 Het immuno-signaal toont vooral het **uitgescheiden materiaal rondom de porie**, niet de porie

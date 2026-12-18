@@ -81,6 +81,11 @@ def build(out_dir, results, meta):
     config = pd.DataFrame([
         ("oct_um_per_px_x", cal["x"]), ("oct_um_per_px_y", cal["y"]),
         ("oct_mm", "x".join(str(v) for v in cal["oct_mm"])),
+        ("oct_ridge_period_px", (r.get("oct_detection") or {}).get("ridge_period_px")),
+        ("oct_tophat_px", (r.get("oct_detection") or {}).get("tophat")),
+        ("oct_tophat_source", (r.get("oct_detection") or {}).get("tophat_source")),
+        ("oct_min_dist_px", (r.get("oct_detection") or {}).get("min_dist")),
+        ("oct_min_dist_source", (r.get("oct_detection") or {}).get("min_dist_source")),
         ("imm_detect", meta.get("imm_detect")),
         ("imm_circularity", meta.get("imm_circularity")),
         ("imm_min_area", meta.get("imm_min_area")),

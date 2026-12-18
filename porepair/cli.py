@@ -68,7 +68,10 @@ def cmd_detect(args):
     reasons = {}
     for r in i_reg["rejections"]:
         reasons[r["reason"]] = reasons.get(r["reason"], 0) + 1
-    print(f"OCT: {len(o['points'])} pores (thr={o['thr']:.1f})")
+    st = o["settings"]
+    rp = (f"ridge period {st['ridge_period_px']} px -> " if st.get("ridge_period_px") else "")
+    print(f"OCT: {len(o['points'])} pores ({rp}top-hat {st['tophat']} px, min-dist {st['min_dist']} px, "
+          f"thr={o['thr']:.1f})")
     print(f"IMM region: {len(i_reg['points'])} pores (rejected {len(i_reg['rejections'])}: {reasons}) "
           f"· IMM top-hat: {len(i_top['points'])} · primary = {args.imm_detect}")
 
@@ -93,7 +96,7 @@ def cmd_detect(args):
             w.writerow([f"{r['x']:.1f}", f"{r['y']:.1f}", f"{r['area']:.0f}", r["reason"]])
     json.dump({"oct": os.path.abspath(args.oct), "imm": os.path.abspath(args.imm),
                "imm_channel": args.imm_channel, "imm_detect": args.imm_detect,
-               "oct_thr": o["thr"], "imm_region_n": len(i_reg["points"]),
+               "oct_thr": o["thr"], "oct_settings": o["settings"], "imm_region_n": len(i_reg["points"]),
                "imm_tophat_n": len(i_top["points"]), "imm_rejected": reasons,
                "imm_region_mask": bool(args.imm_region), "imm_params": i_reg["params"]},
               open(os.path.join(args.out, "meta.json"), "w"), indent=2)
@@ -103,7 +106,8 @@ def cmd_detect(args):
                  os.path.basename(args.oct), os.path.basename(args.imm))
     from . import imm_curator
     imm_curator.build(args.out, os.path.basename(args.imm))
-    print(f"wrote pores/masks/meta, point_picker.html and imm_curator.html to {args.out}")
+    imm_curator.build_annotator(args.out)
+    print(f"wrote pores/masks/meta, point_picker.html, imm_curator.html and imm_annotate.html to {args.out}")
 
 
 def cmd_pick(args):
@@ -163,6 +167,53 @@ def cmd_analyze(args):
     print(f"open the report:  {res.get('report_html')}")
 
 
+def _rebuild_report(out_dir):
+    """Re-render report.html from results.json (after score/sweep added detection files)."""
+    rp = os.path.join(out_dir, "results.json")
+    if not os.path.exists(rp):
+        return None
+    from datetime import datetime
+    from . import report
+    return report.build(out_dir, json.load(open(rp)), date_str=datetime.now().strftime("%Y-%m-%d %H:%M"))
+
+
+def cmd_annotate(args):
+    from . import imm_curator
+    p = imm_curator.build_annotator(args.out)
+    if not p:
+        raise SystemExit("no immuno image found (need meta.json with the image path, or imm_optimized.png)")
+    print(f"wrote {p} — draw 1-2 patches, click every pore in them, export gt_points.json")
+
+
+def cmd_score(args):
+    from . import detscore
+    res = detscore.run_score(args.out, args.gt, points_path=args.imm_points, tol_px=args.tol)
+    print(f"detections {res['detections']} vs ground truth {res['gt']} (tolerance {res['tol_px']} px)")
+    pct = lambda v: "-" if v is None else f"{100 * v:.0f}%"
+    for i, p in enumerate(res["patches"], 1):
+        print(f"  patch {i}: hand {p['n_gt']:>4}  detector {p['n_det']:>4}  TP {p['tp']:>4}  FP {p['fp']:>3}  "
+              f"FN {p['fn']:>3}  precision {pct(p['precision'])}  recall {pct(p['recall'])}  F1 {p['f1']}")
+    P = res["pooled"]
+    print(f"  total  : precision {pct(P['precision'])}  recall {pct(P['recall'])}  F1 {P['f1']}  "
+          f"(detector count = {pct(P['count_ratio'])} of hand count)")
+    rp = _rebuild_report(args.out)
+    print("wrote detection_score.json" + (f"; report updated: {rp}" if rp else ""))
+
+
+def cmd_sweep(args):
+    from . import detscore
+    thr = [float(v) for v in args.thr.split(",")] if args.thr else None
+    diam = tuple(float(v) for v in args.diam.split(",")) if args.diam else detscore.DIAM_FACTORS
+    print("sweeping immuno detection (about 4 s per setting)…")
+    res = detscore.run_sweep(args.out, gt_path=args.gt, thr_mults=thr, diam_factors=diam)
+    if res["best_f1"]:
+        b = res["best_f1"]
+        print(f"best F1 {b['f1']} at thr x{b['thr_mult']}, pore diameter {b['pore_diam_px']} px "
+              f"(used: x{res['base']['thr_mult']}, {res['base']['pore_diam_px']} px)")
+    rp = _rebuild_report(args.out)
+    print("wrote detection_sweep.json/.csv" + (f"; report updated: {rp}" if rp else ""))
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(prog="porepair", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -178,7 +229,8 @@ def main(argv=None):
                    help="WI-G: mask image (nonzero=detect here) restricting immuno detection to a selected area")
     d.add_argument("--merged-blobs", default="split", choices=["split", "reject"],
                    help="WI-C: fused blobs -> split (watershed) or reject")
-    d.add_argument("--oct-tophat", type=int, default=9)
+    d.add_argument("--oct-tophat", type=int, default=None,
+                   help="OCT top-hat radius px (default: 0.15 x measured ridge period)")
     d.add_argument("--imm-tophat", type=int, default=11, help="top-hat detector radius (comparison detector)")
     d.add_argument("--imm-min-area-frac", type=float, default=0.15, help="region: min blob area / median")
     d.add_argument("--imm-max-area-frac", type=float, default=6.0, help="region: max blob area / median")
@@ -192,7 +244,8 @@ def main(argv=None):
                    help="binarisation: otsu (robust) or fixed threshold (MATLAB, after stretch)")
     d.add_argument("--imm-bin-thresh", type=int, default=200, help="fixed binarisation threshold (0-255)")
     d.add_argument("--imm-close", type=int, default=0, help="morphological close radius (MATLAB used 2)")
-    d.add_argument("--min-dist", type=int, default=14)
+    d.add_argument("--min-dist", type=int, default=None,
+                   help="min distance between pores px (OCT default: 0.24 x ridge period; immuno top-hat: 14)")
     d.add_argument("--oct-thr", type=float, default=None, help="fixed threshold (default: adaptive)")
     d.add_argument("--imm-thr", type=float, default=None)
     d.set_defaults(func=cmd_detect)
@@ -237,6 +290,24 @@ def main(argv=None):
     c.add_argument("--out", required=True)
     c.set_defaults(func=lambda a: print("wrote",
                    __import__("porepair.imm_curator", fromlist=["build"]).build(a.out)))
+
+    n = sub.add_parser("annotate", help="build imm_annotate.html: blind ground-truth pore annotation in patches")
+    n.add_argument("--out", required=True)
+    n.set_defaults(func=cmd_annotate)
+
+    s = sub.add_parser("score", help="score the immuno detection against gt_points.json (precision/recall/F1)")
+    s.add_argument("--out", required=True)
+    s.add_argument("--gt", required=True, help="gt_points.json exported by imm_annotate.html")
+    s.add_argument("--imm-points", default=None, help="score curated points JSON instead of imm_pts.npy")
+    s.add_argument("--tol", type=float, default=None, help="match tolerance px (default 0.5 x pore diameter)")
+    s.set_defaults(func=cmd_score)
+
+    w = sub.add_parser("sweep", help="rerun immuno detection over threshold x pore-diameter settings")
+    w.add_argument("--out", required=True)
+    w.add_argument("--gt", default=None, help="gt_points.json: also report F1 per setting")
+    w.add_argument("--thr", default=None, help="comma-separated threshold multipliers (default 0.8,1.0,1.2,1.4,1.6 + used)")
+    w.add_argument("--diam", default=None, help="comma-separated pore-diameter factors (default 0.75,1,1.25)")
+    w.set_defaults(func=cmd_sweep)
 
     args = p.parse_args(argv)
     args.func(args)

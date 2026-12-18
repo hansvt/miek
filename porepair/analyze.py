@@ -314,6 +314,8 @@ def run(out_dir, points_path, oct_mm=(10.0, 10.0), transform_kind="auto",
         tinfo["loo_max_um"] = round(tinfo["loo_max_px"] * imm_um_px, 1)
     Om = T.apply(O)
     roi, overlap = compute_regions(T, oct_valid, imm_bgr, signal_frac)       # AOI, fair region
+    # immuno frame; used by `porepair sweep` to count detections in the same fair region
+    cv2.imwrite(os.path.join(out_dir, "fair_region_mask.png"), (overlap > 0).astype(np.uint8) * 255)
 
     ii = roi[np.clip(Ipts[:, 1].astype(int), 0, Hh - 1),
              np.clip(Ipts[:, 0].astype(int), 0, Ww - 1)] > 0
@@ -465,6 +467,9 @@ def run(out_dir, points_path, oct_mm=(10.0, 10.0), transform_kind="auto",
         "calibration_um_per_px": {"x": SX, "y": SY, "oct_mm": list(oct_mm)},
         "transform": tinfo,
         "registration_check": reg_check,
+        "oct_detection": meta.get("oct_settings") or {"tophat": 9, "min_dist": 14,
+                                                      "tophat_source": "fixed (older run)",
+                                                      "min_dist_source": "fixed (older run)"},
         "imm_detection": {"detector": meta.get("imm_detect"), "params": meta.get("imm_params"),
                           "rejected": meta.get("imm_rejected"), "region_mask": meta.get("imm_region_mask")},
         "roi_mm2": roi_mm2,
