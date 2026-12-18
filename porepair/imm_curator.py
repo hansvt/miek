@@ -14,6 +14,9 @@ import base64
 import cv2
 import numpy as np
 
+from .detect import enhance, CHANNELS
+from .picker import _png_b64
+
 _CSS = r"""
  body{font-family:system-ui,Segoe UI,Arial;margin:0;background:#111;color:#eee}
  header{padding:8px 14px;background:#1b1b1b;border-bottom:1px solid #333;display:flex;gap:10px;align-items:center;flex-wrap:wrap}
@@ -23,10 +26,10 @@ _CSS = r"""
  .viewport{position:absolute;top:52px;left:0;right:0;bottom:0;overflow:hidden;background:#000;cursor:crosshair}
  .wrap{position:absolute;top:0;left:0;transform-origin:0 0}
  .wrap img{display:block}
- .mk{position:absolute;width:12px;height:12px;margin:-6px 0 0 -6px;border:2px solid #2d2;border-radius:50%;box-sizing:border-box;pointer-events:none;transform-origin:center}
- .mk.gt{border-color:#3cf} .mk.auto{border-color:#888;border-style:dashed}
- .patch{position:absolute;border:2px solid #fc3;box-sizing:border-box;pointer-events:none}
- .patch.cur{border-color:#f80}
+ .mk{position:absolute;width:16px;height:16px;margin:-8px 0 0 -8px;border:2px solid #2d2;box-shadow:0 0 0 1.5px #000,inset 0 0 0 1px #000;border-radius:50%;box-sizing:border-box;pointer-events:none;transform-origin:center}
+ .mk.gt{border-color:#3cf} .mk.auto{border-color:#bbb;border-style:dashed}
+ .patch{position:absolute;border:2px dashed #fc3;box-sizing:border-box;pointer-events:none;box-shadow:0 0 0 1px #000}
+ .patch.cur{border-color:#f80;border-style:solid}
 """
 
 # Shared viewer: pan (drag), zoom (wheel), rotate, fit; calls page-defined render() and
@@ -148,7 +151,7 @@ function onClick(x,y){
     corner=null;drawing=false;el('bPatch').classList.remove('on');
     if(r[2]-r[0]<10||r[3]-r[1]<10){hint('patch te klein — opnieuw');return;}
     patches.push({rect:r,points:[]});cur=patches.length-1;hist.push(['newpatch',null,cur]);
-    hint('klik elke porie in de oranje patch (klik op een markering = weghalen)');return;}
+    hint('klik elke porie in de oranje patch (doorgetrokken rand) (klik op een markering = weghalen)');return;}
   const i=patches.findIndex(p=>inRect(p.rect,x,y));
   if(i<0){hint('klik binnen een patch, of maak een nieuwe patch');return;}
   cur=i;const P=patches[i].points;const [bi,bd]=nearestIn(P,x,y);const tol=Math.max(3,7/z);
@@ -167,9 +170,9 @@ hint('▭ nieuwe patch → twee hoeken klikken → elke porie in de patch klikke
 </script></body></html>"""
 
 
-def _b64_png(img):
-    ok, buf = cv2.imencode(".png", img)
-    return base64.b64encode(buf.tobytes()).decode()
+def _file_b64(path):
+    with open(path, "rb") as f:
+        return base64.b64encode(f.read()).decode()
 
 
 def _auto_points(out_dir):
@@ -187,10 +190,8 @@ def build(out_dir, imm_name="immuno"):
     pts_json = _auto_points(out_dir)
     if not (os.path.exists(base) and pts_json):
         return None
-    with open(base, "rb") as f:
-        b64 = base64.b64encode(f.read()).decode()
     html = (_CURATOR.replace("__CSS__", _CSS).replace("__VIEWER__", _VIEWER_JS)
-            .replace("__IMG__", b64).replace("__PTS__", pts_json).replace("__NAME__", imm_name))
+            .replace("__IMG__", _file_b64(base)).replace("__PTS__", pts_json).replace("__NAME__", imm_name))
     path = os.path.join(out_dir, "imm_curator.html")
     with open(path, "w", encoding="utf-8") as f:
         f.write(html)
@@ -203,22 +204,22 @@ def build_annotator(out_dir, imm_name=None):
     if present, the detector's optimised image."""
     meta_path = os.path.join(out_dir, "meta.json")
     meta = json.load(open(meta_path)) if os.path.exists(meta_path) else {}
-    imgs, names = [], []
+    imgs, names = [], []                       # base64 PNGs + their button labels
     raw = cv2.imread(meta["imm"]) if meta.get("imm") else None
     if raw is not None:
-        from .detect import enhance, CHANNELS
-        imgs.append(enhance(raw[:, :, CHANNELS[meta.get("imm_channel", "red")]]))
-        names.append("rood kanaal (CLAHE)")
-    opt = cv2.imread(os.path.join(out_dir, "imm_optimized.png"), cv2.IMREAD_GRAYSCALE)
-    if opt is not None:
-        imgs.append(opt)
+        ch = meta.get("imm_channel", "red")
+        imgs.append(_png_b64(enhance(raw[:, :, CHANNELS[ch]])))
+        names.append({"red": "rood", "green": "groen", "blue": "blauw"}.get(ch, ch) + " kanaal (CLAHE)")
+    opt = os.path.join(out_dir, "imm_optimized.png")
+    if os.path.exists(opt):
+        imgs.append(_file_b64(opt))
         names.append("geoptimaliseerd (detector)")
     if not imgs:
         return None
     pts_json = _auto_points(out_dir) or "[]"
     name = imm_name or os.path.basename(meta.get("imm", "immuno"))
     html = (_ANNOTATOR.replace("__CSS__", _CSS).replace("__VIEWER__", _VIEWER_JS)
-            .replace("__IMGS__", json.dumps(["data:image/png;base64," + _b64_png(i) for i in imgs]))
+            .replace("__IMGS__", json.dumps(["data:image/png;base64," + b for b in imgs]))
             .replace("__IMG_NAMES__", json.dumps(names)).replace("__IMG0__", names[0])
             .replace("__PTS__", pts_json).replace("__NAME__", name))
     path = os.path.join(out_dir, "imm_annotate.html")

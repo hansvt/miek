@@ -5,12 +5,17 @@
 Figures are generated with matplotlib and embedded (base64) so the report is one file.
 """
 import os
+import re
+import html as _html
+import json
 import base64
 import numpy as np
 
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+
+from .detscore import detection_fingerprint
 
 OCT_C, IMM_C, SH_C = "#e0218a", "#f0b400", "#1f9d55"   # magenta / amber / green
 
@@ -156,7 +161,7 @@ def _registration_parts(r):
     if comp:
         body = "".join(
             f"<tr class='{'chosen' if c.get('chosen') else ''}'><td class='l'>{_KIND_NL.get(c['kind'], c['kind'])}"
-            f"{' ✓' if c.get('chosen') else ''}</td><td>{_px(c['fit_mean_px'])}</td>"
+            f"{' (gekozen)' if c.get('chosen') else ''}</td><td>{_px(c['fit_mean_px'])}</td>"
             f"<td>{_px(c['loo_mean_px'])}</td><td>{_px(c['loo_max_px'])}</td></tr>" for c in comp)
         comp_html = (f"<table><tr><th class='l'>Transform ({sel})</th><th>fit-residu gem. (px)</th>"
                      f"<th>LOO gem. (px)</th><th>LOO max (px)</th></tr>{body}</table>")
@@ -169,7 +174,7 @@ def _registration_parts(r):
     rc = r.get("registration_check") or {}
     warn = ""
     if rc.get("warning"):
-        warn = (f'<div class="warn"><b>⚠ Registratiefout vergelijkbaar met de poriënafstand.</b> '
+        warn = (f'<div class="warn"><b>Let op: registratiefout vergelijkbaar met de poriënafstand.</b> '
                 f'De grootste leave-one-out-fout ({_px(rc.get("loo_max_px"))} px) is meer dan '
                 f'{rc["limit_frac"]:.0%} van de immuno-poriënafstand ({_px(rc.get("imm_pore_spacing_px"))} px). '
                 f'Een porie kan dan met zijn buur gematcht worden. Voeg goed verspreide ankerpunten toe.</div>')
@@ -277,7 +282,6 @@ def _load_json(out_dir, name):
     p = os.path.join(out_dir, name)
     if not os.path.exists(p):
         return None
-    import json
     with open(p) as f:
         return json.load(f)
 
@@ -291,14 +295,15 @@ def _fig_sweep(out_dir, sw):
     fig, path = _fig(os.path.join(out_dir, "fig_sweep.png"), 9.0 if has_f1 else 5.6, 3.2)
     axes = [fig.add_subplot(1, 2 if has_f1 else 1, i + 1) for i in range(2 if has_f1 else 1)]
     key = "n_fair" if sw.get("has_fair_region") else "n_region"
-    shades = ["#9ecae1", "#3182bd", "#08306b", "#6baed6"]
+    shades = ["#0072B2", "#D55E00", "#009E73", "#CC79A7"]   # Okabe-Ito
+    marks = ["o", "s", "^", "D"]
     for i, f in enumerate(sorted({k["diam_factor"] for k in rows})):
         sub = sorted((k for k in rows if k["diam_factor"] == f), key=lambda k: k["thr_mult"])
         lab = f"poriediameter {sub[0]['pore_diam_px']:.0f} px"
-        axes[0].plot([k["thr_mult"] for k in sub], [k[key] for k in sub], "o-", ms=3,
+        axes[0].plot([k["thr_mult"] for k in sub], [k[key] for k in sub], marker=marks[i % 4], ls="-", ms=4,
                      color=shades[i % 4], label=lab)
         if has_f1:
-            axes[1].plot([k["thr_mult"] for k in sub], [k["f1"] for k in sub], "o-", ms=3,
+            axes[1].plot([k["thr_mult"] for k in sub], [k["f1"] for k in sub], marker=marks[i % 4], ls="-", ms=4,
                          color=shades[i % 4], label=lab)
     used = next((k for k in rows if k.get("used")), None)
     if used:
@@ -321,18 +326,25 @@ def _detection_quality_section(out_dir, img):
     sw = _load_json(out_dir, "detection_sweep.json")
     if not sc and not sw:
         return ""
+    now = detection_fingerprint(out_dir)
+    stale = [n for n, d in (("score", sc), ("sweep", sw)) if d and d.get("fingerprint") != now]
+    sc = None if "score" in stale else sc
+    sw = None if "sweep" in stale else sw
+    stale_html = (f'<div class="warn">De opgeslagen {" en ".join(stale)} hoort bij een eerdere '
+                  f'immuno-detectie (andere instellingen of aantal poriën) en wordt daarom niet getoond. '
+                  f'Draai <code>porepair {" / ".join(stale)}</code> opnieuw.</div>') if stale else ""
     pct = lambda v: "—" if v is None else f"{100 * v:.0f}%"
-    parts = ["<h2>Detectiegevoeligheid (immuno)</h2>"]
+    parts = ["<h2>Detectiegevoeligheid (immuno)</h2>", stale_html]
     if sc:
         P = sc["pooled"]
-        rows = "".join(
-            f"<tr><td class='l'>patch {i + 1} ({p['rect'][2] - p['rect'][0]:.0f}×{p['rect'][3] - p['rect'][1]:.0f} px)</td>"
-            f"<td>{p['n_gt']}</td><td>{p['n_det']}</td><td>{p['tp']}</td><td>{p['fp']}</td><td>{p['fn']}</td>"
-            f"<td>{pct(p['precision'])}</td><td>{pct(p['recall'])}</td><td>{p['f1'] if p['f1'] is not None else '—'}</td></tr>"
-            for i, p in enumerate(sc["patches"]))
-        rows += (f"<tr class='chosen'><td class='l'><b>totaal</b></td><td>{P['n_gt']}</td><td>{P['n_det']}</td>"
-                 f"<td>{P['tp']}</td><td>{P['fp']}</td><td>{P['fn']}</td><td><b>{pct(P['precision'])}</b></td>"
-                 f"<td><b>{pct(P['recall'])}</b></td><td><b>{P['f1'] if P['f1'] is not None else '—'}</b></td></tr>")
+        def row(label, p, total=False):
+            b0, b1 = ("<b>", "</b>") if total else ("", "")
+            rates = (pct(p["precision"]), pct(p["recall"]), _px(p["f1"], 3))
+            return (f"<tr class='{'chosen' if total else ''}'><td class='l'>{b0}{label}{b1}</td>"
+                    + "".join(f"<td>{p[k]}</td>" for k in ("n_gt", "n_det", "tp", "fp", "fn"))
+                    + "".join(f"<td>{b0}{v}{b1}</td>" for v in rates) + "</tr>")
+        rows = "".join(row(f"patch {i + 1} ({p['rect'][2] - p['rect'][0]:.0f}×{p['rect'][3] - p['rect'][1]:.0f} px)", p)
+                       for i, p in enumerate(sc["patches"])) + row("totaal", P, total=True)
         ratio = P.get("count_ratio")
         ratio_txt = (f" De detector telt in de patches <b>{100 * ratio:.0f}%</b> van het handmatig getelde aantal."
                      if ratio is not None else "")
@@ -382,9 +394,8 @@ def _oct_settings_text(r):
     s = r.get("oct_detection") or {}
     if not s:
         return ""
-    rp = s.get("ridge_period_px")
-    src = ("afgeleid van de gemeten ridge-periode (" + f"{rp:.0f} px" + ")" if rp and
-           "ridge" in str(s.get("tophat_source")) else s.get("tophat_source", "?"))
+    src = (f"afgeleid van de gemeten ridge-periode ({s['ridge_period_px']:.0f} px)"
+           if s.get("from_ridge_period") else s.get("tophat_source", "?"))
     return (f"OCT top-hat {s.get('tophat')} px, minimale porie-afstand {s.get('min_dist')} px — {src}"
             + (f"; drempel {s['thr']}" if s.get("thr") is not None else "") + ".")
 
@@ -424,7 +435,8 @@ def build(out_dir, r, date_str=""):
     dfr = r.get("density_fair_per_mm2") or {}
 
     def img(path, cap):
-        return f'<div class="fig"><img src="{_b64_scaled(path)}"><div class="cap">{cap}</div></div>'
+        alt = _html.escape(re.sub(r"<[^>]+>", "", cap), quote=True)
+        return f'<div class="fig"><img src="{_b64_scaled(path)}" alt="{alt}"><div class="cap">{cap}</div></div>'
 
     sens_rows = "".join(
         f"<tr class='{'chosen' if v.get('used') else ''}'><td>{v.get('radius_px', '—')} px "
@@ -524,8 +536,8 @@ zijn gewogen volgens Hanisch, zodat dat weglaten de afstand niet naar beneden tr
    <tr><th class="l" colspan="5">Context</th></tr>
    {_ipd_row('alle AOI-poriën — OCT (zonder rand-correctie)', ipd.get('all_oct'))}
    {_ipd_row('alle AOI-poriën — immuno (zonder rand-correctie)', ipd.get('all_imm'))}
-   {_ipd_row('gematchte poriën — OCT ⚠ naar boven vertekend', ipd.get('matched_oct'))}
-   {_ipd_row('gematchte poriën — immuno ⚠ naar boven vertekend', ipd.get('matched_imm'))}
+   {_ipd_row('gematchte poriën — OCT (naar boven vertekend)', ipd.get('matched_oct'))}
+   {_ipd_row('gematchte poriën — immuno (naar boven vertekend)', ipd.get('matched_imm'))}
   </table>
   <div class="cap">Waarden in µm. De afstand binnen de <b>gematchte</b> subset is naar boven vertekend: die
    subset is ijler (niet elke porie is gematcht), dus de dichtstbijzijnde gematchte buur ligt verder weg.</div>

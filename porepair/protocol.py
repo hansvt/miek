@@ -5,6 +5,7 @@ from docx import Document
 from docx.shared import Pt
 
 from .transform import AUTO_TOL_PX
+from .detect import OCT_TOPHAT_FRAC, OCT_MINDIST_FRAC, SIGNAL_BLUR_SIGMA
 
 
 def _p(doc, text, bold_lead=None):
@@ -67,15 +68,15 @@ def build(out_dir, results, meta):
 
     doc.add_heading("OCT pore detection", level=2)
     od = r.get("oct_detection") or {}
-    if od.get("ridge_period_px") and "ridge" in str(od.get("tophat_source")):
+    if od.get("from_ridge_period"):
         scale_txt = (f" The detector's length scales were derived from the image itself: the ridge "
                      f"period, measured as the peak of the frequency-weighted radial power spectrum "
                      f"of windowed tiles inside the valid tissue, was {od['ridge_period_px']:.1f} px; "
-                     f"the top-hat radius was set to 0.15 and the minimum distance between pores to "
-                     f"0.24 times this period ({od.get('tophat')} and {od.get('min_dist')} px).")
+                     f"the top-hat radius was set to {OCT_TOPHAT_FRAC} and the minimum distance between "
+                     f"pores to {OCT_MINDIST_FRAC} times this period ({od.get('tophat')} and {od.get('min_dist')} px).")
     else:
-        scale_txt = (f" A top-hat radius of {od.get('tophat', 9)} px and a minimum distance between "
-                     f"pores of {od.get('min_dist', 14)} px were used.")
+        scale_txt = (f" A top-hat radius of {od['tophat']} px and a minimum distance between "
+                     f"pores of {od['min_dist']} px were used.")
     _p(doc, "OCT pores (bright dots) were detected with a white top-hat followed by local-maxima "
             "detection, with the threshold set adaptively at the knee of the peak-count-versus-"
             "threshold curve. Detection was restricted to valid tissue (excluding the black "
@@ -144,7 +145,7 @@ def build(out_dir, results, meta):
             f"mapped into the immunolabel frame via the transform so the same area was used in both "
             f"images. The fair region was the part of the AOI where the immunolabel image showed print "
             f"signal ({(r.get('fair_region') or {}).get('mm2', float('nan')):.1f} mm², "
-            f"{r['roi_covered_by_print_pct']}% of the AOI): the red channel was blurred (σ = 15 px) and "
+            f"{r['roi_covered_by_print_pct']}% of the AOI): the {(r.get('fair_region') or {}).get('channel', 'red')} channel was blurred (σ = {SIGNAL_BLUR_SIGMA:g} px) and "
             f"thresholded at the background level plus {(r.get('fair_region') or {}).get('signal_frac', 0.25)} "
             f"× the difference between the print and background levels. Only there can both methods "
             f"detect a pore, so counts and matching are reported for the AOI and for the fair region. Pores "

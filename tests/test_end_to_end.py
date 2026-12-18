@@ -117,8 +117,8 @@ def test_registration_warning_when_anchor_error_near_pore_spacing(tmp_path, sim)
     rc = r["registration_check"]
     assert rc["warning"] is True
     assert rc["loo_max_px"] > 0.5 * rc["imm_pore_spacing_px"]
-    assert "Registratiefout vergelijkbaar" in open(os.path.join(out, "report.html"), encoding="utf-8").read()
-    assert "⚠" in open(os.path.join(out, "RESULTS.md"), encoding="utf-8").read()
+    assert "Let op: registratiefout vergelijkbaar" in open(os.path.join(out, "report.html"), encoding="utf-8").read()
+    assert "Let op: registratiefout" in open(os.path.join(out, "RESULTS.md"), encoding="utf-8").read()
 
 
 # ----------------------------------------------------------------------------- Stage 2

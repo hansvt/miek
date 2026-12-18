@@ -374,7 +374,7 @@ class App:
         self.l2_stats = tk.Label(self.f2_review, text="", fg="#ccc", bg="#111", justify="left", anchor="w")
         self.l2_stats.pack(side="bottom", fill="x", padx=10)
         rmid = tk.Frame(self.f2_review, bg="#111"); rmid.pack(side="top", fill="both", expand=True, padx=6, pady=4)
-        self.p2_overlay = Panel(rmid, "Overlay (OCT magenta op immuno groen; oranje = overeenkomend gebied)", "o", self)
+        self.p2_overlay = Panel(rmid, "Overlay (OCT magenta op immuno groen; oranje = overeenkomend gebied; blauw = eerlijk gebied: AOI met immuno-signaal)", "o", self)
         self.p2_overlay.frame.pack(padx=4)
 
         self.f2_pick.pack(fill="both", expand=True)   # default sub-view
@@ -484,19 +484,11 @@ class App:
 
     def _radius_mode(self):
         """'auto' | 'fixed' | radius in px, from the step-3 'match-straal' field."""
-        v = self.radius_var.get().strip().lower()
-        if v in ("auto", ""):
-            return "auto"
-        if v in ("vast", "fixed"):
-            return "fixed"
         try:
-            px = float(v.replace(",", "."))
-            if px > 0:
-                return px
+            return A.parse_radius_mode(self.radius_var.get())
         except ValueError:
-            pass
-        messagebox.showerror("porepair", "match-straal moet 'auto', 'vast' of een getal (px) zijn.")
-        return None
+            messagebox.showerror("porepair", "match-straal moet 'auto', 'vast' of een getal (px) zijn.")
+            return None
 
     def _signal_frac(self):
         try:
@@ -708,7 +700,11 @@ class App:
             messagebox.showerror("porepair", f"OCT-detectie: {e}.")
             return
         self.status.config(text="OCT-poriën detecteren (ridge-periode meten)…"); self.root.update()
-        self.det_o = D.detect(self.oct_bgr, mode="oct", tophat=th, min_dist=md, thr=thr)
+        prev = (self.det_o or {}).get("settings") or {}
+        ridge = ({"period_px": prev["ridge_period_px"], "n_tiles": prev["ridge_period_tiles"],
+                  "prominence": prev["ridge_period_prominence"]}
+                 if prev.get("ridge_period_px") else None)          # same image: skip the FFT
+        self.det_o = D.detect(self.oct_bgr, mode="oct", tophat=th, min_dist=md, thr=thr, ridge=ridge)
         st = self.det_o["settings"]
         rp = f"ridge-periode {st['ridge_period_px']:.0f} px → " if st.get("ridge_period_px") else ""
         self.oct_info.config(text=f"{len(self.det_o['points'])} poriën · {rp}top-hat {st['tophat']}, "
@@ -908,7 +904,7 @@ class App:
                f"Rapport: report.html · interactieve viewer: overlay_viewer.html\n"
                f"(+ overlay_aoi.png, results.xlsx, protocol.docx, *_nn.csv, matched_pairs.csv)")
         if (res.get("registration_check") or {}).get("warning"):
-            msg += ("\n\n⚠ Registratiefout (LOO) is vergelijkbaar met de poriënafstand — matches kunnen "
+            msg += ("\n\nLet op: registratiefout (LOO) is vergelijkbaar met de poriënafstand — matches kunnen "
                     "een buur-porie zijn. Voeg goed verspreide ankerpunten toe.")
         messagebox.showinfo("porepair — klaar", msg)
         rep = res.get("report_html")

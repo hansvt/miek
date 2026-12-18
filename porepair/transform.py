@@ -65,9 +65,6 @@ class Transform:
         pred = self.apply(self._O)
         return np.linalg.norm(pred - self._I, axis=1)
 
-    def loo_errors(self):
-        return loo_errors(self.kind, self._O, self._I)
-
     def describe(self):
         d = self.residuals()
         info = {"kind": self.kind, "residual_mean_px": float(d.mean()),

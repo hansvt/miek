@@ -127,8 +127,6 @@ def test_loo_is_zero_on_exact_similarity(kind, sim):
     e = loo_errors(kind, ANCHORS, apply_affine(Am, t, ANCHORS))
     assert e is not None and len(e) == len(ANCHORS)
     assert max(e) < 1e-6
-    T = Transform(kind, ANCHORS, apply_affine(Am, t, ANCHORS))
-    np.testing.assert_allclose(T.loo_errors(), e)
 
 
 def test_loo_needs_min_points_plus_one(sim):
@@ -318,6 +316,37 @@ def test_nn_hanisch_is_closer_to_truth_than_naive_or_plain_border():
     b = {k: np.mean(v) for k, v in bias.items()}
     assert b["naive"] > 0 and b["border"] < 0
     assert abs(b["hanisch"]) < min(abs(b["naive"]), abs(b["border"]))
+
+
+def test_nn_edge_corrected_treats_image_border_as_edge():
+    """A region filling the whole image: pores at the image border must be excluded too."""
+    region = np.ones((200, 200), np.uint8)
+    P = grid_points(5, 5, 195, 195, 20)
+    d, w, n_in, n_ex = A._nn_edge_corrected(P, P, region)
+    edge = np.minimum.reduce([P[:, 0] + 1, 200 - P[:, 0], P[:, 1] + 1, 200 - P[:, 1]])
+    assert n_ex == int((edge < 20).sum()) and n_ex > 0
+    assert np.isfinite(w).all() and (w > 0).all()
+
+
+def test_signal_mask_uses_the_given_channel():
+    h, w = 300, 300
+    aoi = np.zeros((h, w), np.uint8); aoi[50:250, 50:250] = 1
+    printed = np.zeros((h, w), bool); printed[:, :150] = True
+    img = _textured_print(h, w, printed)[:, :, ::-1].copy()          # signal in blue, not red
+    assert immuno_signal_mask(img, aoi, channel="red").sum() == 0
+    assert immuno_signal_mask(img, aoi, channel="blue").sum() > 0.4 * aoi.sum()
+
+
+@pytest.mark.parametrize("value,expected", [("auto", "auto"), ("", "auto"), ("vast", "fixed"),
+                                            ("fixed", "fixed"), ("8.5", 8.5), ("8,5", 8.5)])
+def test_parse_radius_mode(value, expected):
+    assert A.parse_radius_mode(value) == expected
+
+
+@pytest.mark.parametrize("value", ["0", "-3", "wide"])
+def test_parse_radius_mode_rejects(value):
+    with pytest.raises(ValueError):
+        A.parse_radius_mode(value)
 
 
 def test_nn_edge_corrected_too_few_points():

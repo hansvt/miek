@@ -14,6 +14,14 @@ def build(out_dir, results, meta):
     mrd = r.get("match_radius_detail", {})
     t = r["transform"]
 
+    mc = r.get("match_chance") or {}
+    od = r.get("oct_detection") or {}
+    rs = r.get("match_radius_selection") or {}
+    dfr = r.get("density_fair_per_mm2") or {}
+    fip = r.get("interpore_distance_fair_um") or {}
+    fr = r.get("fair_region") or {}
+    rc = r.get("registration_check") or {}
+
     def st(d, k):
         return d[k] if d else None
 
@@ -21,7 +29,7 @@ def build(out_dir, results, meta):
         ("OCT image", os.path.basename(r["images"]["oct"])),
         ("immuno image", os.path.basename(r["images"]["imm"])),
         ("AOI area (mm^2)", r["roi_mm2"]),
-        ("fair region area (mm^2) = AOI with immuno signal", (r.get("fair_region") or {}).get("mm2")),
+        ("fair region area (mm^2) = AOI with immuno signal", fr.get("mm2")),
         ("fair region as % of AOI", r["roi_covered_by_print_pct"]),
         ("OCT pores (AOI)", r["counts_full_roi"]["oct"]),
         ("immuno pores (AOI)", r["counts_full_roi"]["imm"]),
@@ -29,8 +37,8 @@ def build(out_dir, results, meta):
         ("immuno pores (fair region)", r["counts_fair_region"]["imm"]),
         ("density OCT, AOI (/mm^2)", r["density_per_mm2"]["oct"]),
         ("density immuno, AOI (/mm^2)", r["density_per_mm2"]["imm"]),
-        ("density OCT, fair region (/mm^2)", (r.get("density_fair_per_mm2") or {}).get("oct")),
-        ("density immuno, fair region (/mm^2)", (r.get("density_fair_per_mm2") or {}).get("imm")),
+        ("density OCT, fair region (/mm^2)", dfr.get("oct")),
+        ("density immuno, fair region (/mm^2)", dfr.get("imm")),
         ("shared pores (fair region)", r["matching_fair_region"]["shared"]),
         ("OCT-only pores (fair region)", r["matching_fair_region"]["oct_only"]),
         ("immuno-only pores (fair region)", r["matching_fair_region"]["imm_only"]),
@@ -38,18 +46,18 @@ def build(out_dir, results, meta):
         ("OCT-only pores (AOI)", r["matching_full_roi"]["oct_only"]),
         ("immuno-only pores (AOI)", r["matching_full_roi"]["imm_only"]),
         ("match radius (px)", r["match_radius_px"]),
-        ("match radius mode", (r.get("match_radius_selection") or {}).get("mode")),
-        ("match radius, fixed formula (px)", (r.get("match_radius_selection") or {}).get("fixed_formula_px")),
-        ("chance match rate, fair region (shifted OCT)", (r.get("match_chance") or {}).get("chance_frac")),
-        ("real match rate, fair region", (r.get("match_chance") or {}).get("real_frac")),
-        ("shared pores expected by chance (fair region)", (r.get("match_chance") or {}).get("expected_chance_shared")),
-        ("shared pores above chance (fair region)", (r.get("match_chance") or {}).get("excess_shared")),
+        ("match radius mode", rs.get("mode")),
+        ("match radius, fixed formula (px)", rs.get("fixed_formula_px")),
+        ("chance match rate, fair region (shifted OCT)", mc.get("chance_frac")),
+        ("real match rate, fair region", mc.get("real_frac")),
+        ("shared pores expected by chance (fair region)", mc.get("expected_chance_shared")),
+        ("shared pores above chance (fair region)", mc.get("excess_shared")),
         ("inter-pore dist OCT, fair region, edge-corrected (µm, median) [headline]",
-         st((r.get("interpore_distance_fair_um") or {}).get("oct"), "median")),
+         st(fip.get("oct"), "median")),
         ("inter-pore dist immuno, fair region, edge-corrected (µm, median)",
-         st((r.get("interpore_distance_fair_um") or {}).get("imm"), "median")),
+         st(fip.get("imm"), "median")),
         ("pores excluded at fair-region edge (OCT / immuno)",
-         "{oct} / {imm}".format(**(r.get("interpore_distance_fair_um") or {}).get("n_excluded_edge", {"oct": "-", "imm": "-"}))),
+         "{oct} / {imm}".format(**fip.get("n_excluded_edge", {"oct": "-", "imm": "-"}))),
         ("inter-pore dist matched OCT (µm, median) [biased high]", st(ipd.get("matched_oct"), "median")),
         ("inter-pore dist matched immuno (µm, median) [biased high]", st(ipd.get("matched_imm"), "median")),
         ("inter-pore dist all OCT (µm, median)", st(ipd.get("all_oct"), "median")),
@@ -66,7 +74,7 @@ def build(out_dir, results, meta):
         ("fit residual mean (px)", t["residual_mean_px"]),
         ("fit residual max (px)", t["residual_max_px"]),
         ("immuno µm per px", t.get("imm_um_per_px")),
-        ("LOO max > limit x pore spacing (warning)", (r.get("registration_check") or {}).get("warning")),
+        ("LOO max > limit x pore spacing (warning)", rc.get("warning")),
         ("scale", t["scale"]),
         ("rotation (deg)", t["rotation_deg"]),
         ("axis angle (deg, 90=no shear)", t["axis_angle_deg"]),
@@ -81,11 +89,11 @@ def build(out_dir, results, meta):
     config = pd.DataFrame([
         ("oct_um_per_px_x", cal["x"]), ("oct_um_per_px_y", cal["y"]),
         ("oct_mm", "x".join(str(v) for v in cal["oct_mm"])),
-        ("oct_ridge_period_px", (r.get("oct_detection") or {}).get("ridge_period_px")),
-        ("oct_tophat_px", (r.get("oct_detection") or {}).get("tophat")),
-        ("oct_tophat_source", (r.get("oct_detection") or {}).get("tophat_source")),
-        ("oct_min_dist_px", (r.get("oct_detection") or {}).get("min_dist")),
-        ("oct_min_dist_source", (r.get("oct_detection") or {}).get("min_dist_source")),
+        ("oct_ridge_period_px", od.get("ridge_period_px")),
+        ("oct_tophat_px", od.get("tophat")),
+        ("oct_tophat_source", od.get("tophat_source")),
+        ("oct_min_dist_px", od.get("min_dist")),
+        ("oct_min_dist_source", od.get("min_dist_source")),
         ("imm_detect", meta.get("imm_detect")),
         ("imm_circularity", meta.get("imm_circularity")),
         ("imm_min_area", meta.get("imm_min_area")),
@@ -101,7 +109,7 @@ def build(out_dir, results, meta):
         "Summary": summary,
         "Transform": transform,
         "Transform_LOO": pd.DataFrame(t.get("comparison") or []),
-        "Radius_Selection": pd.DataFrame((r.get("match_radius_selection") or {}).get("candidates") or []),
+        "Radius_Selection": pd.DataFrame(rs.get("candidates") or []),
         "Match_Sensitivity": pd.DataFrame([
             {"factor": v.get("factor"), "radius_px": v.get("radius_px"), "used": v.get("used"),
              "shared": v["shared"], "expected_by_chance": v.get("expected_chance_shared"),

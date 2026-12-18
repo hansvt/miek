@@ -260,7 +260,15 @@ few % of 547; scored against an OCT patch if Stage 5 has one.
 0 → 1 → 2 → 3 → 4 are sequential (each uses the previous). 5 depends on your annotation and can
 start (curator patch mode) any time after 0. 6 is independent of 1–4.
 
+## Reviews (2026-12-18)
+`/code-review`, `/simplify` and `uiux-review` run on the whole branch before the PR. Fixes: signal
+mask follows the chosen channel; image border counts as an edge for spacing; stale score/sweep
+hidden in the report; shared helpers (`points_in_mask`, `load_mask`, `parse_radius_mode`); larger,
+outlined markers and dashed/solid patches in the annotator; no ✓/⚠ glyphs; Okabe-Ito sweep chart
+with markers; figure alt text. 78 tests pass; GUI smoke test passes.
+
 ## Afterwards (not in this plan)
-`/code-review` + `/simplify` on each stage; update `wiki/analysis-metrics.md`,
+Remaining from the reviews: cache top-hat per diameter in `sweep`; retune immuno defaults once the
+annotation exists (step 3 defaults find far more pores than out5's tuned settings); update `wiki/analysis-metrics.md`,
 `wiki/registration.md`, `tasks.md`, `QUICKSTART.md`. Separate plan for code structure
 (shared save/overlay code, GUI threading, pinned deps, `.gitignore` for `out*/`).

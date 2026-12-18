@@ -6,6 +6,7 @@ Two modes:
         which drops the ruler, stray objects and background speckle.
 Threshold is adaptive by default (knee of the peak-count vs threshold curve).
 """
+import os
 import cv2
 import numpy as np
 from scipy import ndimage as ndi
@@ -122,11 +123,14 @@ OCT_MINDIST_FRAC = 0.24
 OCT_FIXED = {"tophat": 9, "min_dist": 14}
 
 
-def oct_settings(gray, valid=None, tophat=None, min_dist=None):
+def oct_settings(gray, valid=None, tophat=None, min_dist=None, ridge=None):
     """Top-hat radius and peak min-distance for OCT detection: derived from the ridge period
-    unless given explicitly (explicit values win; fixed 9 / 14 px if no period is found)."""
+    unless given explicitly (explicit values win; fixed 9 / 14 px if no period is found).
+    `ridge` = a previous `estimate_ridge_period` result for this image (skips the FFT)."""
     valid = _valid_oct(gray) if valid is None else valid
-    rp = estimate_ridge_period(gray, valid) if (tophat is None or min_dist is None) else None
+    rp = None
+    if tophat is None or min_dist is None:
+        rp = ridge if ridge is not None else estimate_ridge_period(gray, valid)
     period = rp["period_px"] if rp else None
     out = {"ridge_period_px": period, "ridge_period_tiles": rp["n_tiles"] if rp else 0,
            "ridge_period_prominence": rp["prominence"] if rp else None}
@@ -137,18 +141,42 @@ def oct_settings(gray, valid=None, tophat=None, min_dist=None):
             out[key], out[key + "_source"] = max(2, int(round(frac * period))), "ridge period"
         else:
             out[key], out[key + "_source"] = OCT_FIXED[key], "fixed (no ridge period found)"
+    out["from_ridge_period"] = "ridge period" in (out["tophat_source"], out["min_dist_source"])
     return out
 
 
-def detect(image_bgr, mode="oct", channel="red", tophat=9, min_dist=14, thr=None):
+def points_in_mask(mask, xy):
+    """True where point [x, y] (px) falls on a nonzero pixel of `mask`; points outside the
+    image are outside the mask (not clipped onto the border pixel)."""
+    xy = np.asarray(xy, float).reshape(-1, 2)
+    h, w = mask.shape[:2]
+    x, y = np.floor(xy[:, 0]).astype(int), np.floor(xy[:, 1]).astype(int)
+    inside = (x >= 0) & (x < w) & (y >= 0) & (y < h)
+    out = np.zeros(len(xy), bool)
+    out[inside] = mask[y[inside], x[inside]] > 0
+    return out
+
+
+def load_mask(path, shape):
+    """Binary mask (uint8 0/1) from an image file, resized (nearest) to `shape`; None if absent."""
+    m = cv2.imread(path, cv2.IMREAD_GRAYSCALE) if os.path.exists(path) else None
+    if m is None:
+        return None
+    if m.shape != tuple(shape[:2]):
+        m = cv2.resize(m, (shape[1], shape[0]), interpolation=cv2.INTER_NEAREST)
+    return (m > 0).astype(np.uint8)
+
+
+def detect(image_bgr, mode="oct", channel="red", tophat=9, min_dist=14, thr=None, ridge=None):
     """Top-hat + local-maxima pore detection. For mode="oct", tophat/min_dist=None derive them
-    from the ridge period (see `oct_settings`); the result then carries `settings`."""
+    from the ridge period (see `oct_settings`; `ridge` reuses a measured period). The result
+    carries `settings`."""
     settings = None
     if mode == "oct":
         gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY) if image_bgr.ndim == 3 else image_bgr
         valid = _valid_oct(gray)
         if tophat is None or min_dist is None:
-            settings = oct_settings(gray, valid, tophat, min_dist)
+            settings = oct_settings(gray, valid, tophat, min_dist, ridge=ridge)
             tophat, min_dist = settings["tophat"], settings["min_dist"]
     elif mode == "imm":
         gray = image_bgr[:, :, CHANNELS[channel]] if image_bgr.ndim == 3 else image_bgr
@@ -387,7 +415,10 @@ def draw_rejections(det):
     return vis
 
 
-def immuno_signal_mask(image_bgr, aoi, channel="red", signal_frac=0.25, blur_sigma=15.0,
+SIGNAL_BLUR_SIGMA = 15.0        # px; immuno_signal_mask blur (about half a ridge period)
+
+
+def immuno_signal_mask(image_bgr, aoi, channel="red", signal_frac=0.25, blur_sigma=SIGNAL_BLUR_SIGMA,
                        min_frac=0.01, close=31):
     """Stage 2 — where the immuno image actually has print signal, computed INSIDE the AOI.
 

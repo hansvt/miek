@@ -160,3 +160,18 @@ def test_annotator_page_builds(run_dir):
     html = open(p, encoding="utf-8").read()
     assert "gt_points.json" in html and "__" not in html.replace("__proto__", "")
     assert html.count("data:image/png;base64,") == 1      # no imm_optimized.png -> one background
+
+
+def test_report_hides_stale_score(run_dir):
+    """A score made for an earlier detection must not be shown as if it were current."""
+    from porepair import report
+    out, _ = run_dir
+    S.run_score(str(out), str(out / "gt_points.json"))
+    img = lambda path, cap: ""
+    html = report._detection_quality_section(str(out), img)
+    assert "precisie" in html and "eerdere" not in html
+    meta = json.load(open(out / "meta.json"))
+    meta["imm_params"]["thr_mult"] = 1.5                     # re-detected with other settings
+    (out / "meta.json").write_text(json.dumps(meta))
+    html = report._detection_quality_section(str(out), img)
+    assert "eerdere" in html and "<th>precisie</th>" not in html

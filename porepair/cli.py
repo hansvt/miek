@@ -25,13 +25,10 @@ def _parse_mm(s):
 
 
 def _parse_radius(s):
-    s = str(s).strip().lower()
-    if s in ("auto", "fixed"):
-        return s
     try:
-        return float(s)
-    except ValueError:
-        raise SystemExit(f"--match-radius must be auto, fixed or a number (px), got {s!r}")
+        return A.parse_radius_mode(s)
+    except ValueError as e:
+        raise SystemExit(f"--match-radius: {e}")
 
 
 def cmd_detect(args):
@@ -46,12 +43,9 @@ def cmd_detect(args):
     # WI-G: optional user-selected region mask (nonzero = detect here). Else print body.
     region_mask = None
     if args.imm_region:
-        rm = cv2.imread(args.imm_region, cv2.IMREAD_GRAYSCALE)
-        if rm is None:
+        region_mask = D.load_mask(args.imm_region, imm_bgr.shape)
+        if region_mask is None:
             raise SystemExit(f"could not read region mask {args.imm_region}")
-        if rm.shape != imm_bgr.shape[:2]:
-            rm = cv2.resize(rm, (imm_bgr.shape[1], imm_bgr.shape[0]), interpolation=cv2.INTER_NEAREST)
-        region_mask = (rm > 0).astype(np.uint8)
         cv2.imwrite(os.path.join(args.out, "imm_region_mask.png"), region_mask * 255)
 
     # immuno: run BOTH detectors, save both images; primary (feeds analysis) = --imm-detect

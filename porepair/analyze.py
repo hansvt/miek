@@ -12,7 +12,7 @@ from scipy.spatial import cKDTree
 from scipy.ndimage import distance_transform_edt
 
 from .transform import Transform, select_transform
-from .detect import enhance, immuno_signal_mask
+from .detect import enhance, immuno_signal_mask, points_in_mask, OCT_FIXED
 from . import report
 from . import overlay_viewer
 
@@ -40,7 +40,9 @@ def _nn_edge_corrected(xy_px, xy_um, region):
     if n < 2:
         return np.array([]), np.array([]), n, 0
     H, W = region.shape
-    edge = distance_transform_edt(region > 0)
+    # the image border counts as region edge too (a zero pad), else pores at the border keep
+    # neighbours that may lie outside the image
+    edge = distance_transform_edt(np.pad(region > 0, 1))[1:-1, 1:-1]
     xi = np.clip(np.round(xy_px[:, 0]).astype(int), 0, W - 1)
     yi = np.clip(np.round(xy_px[:, 1]).astype(int), 0, H - 1)
     d_px, j = cKDTree(xy_px).query(xy_px, k=2)
@@ -160,14 +162,14 @@ def compute_aoi(T, oct_valid, imm_print, Hh, Ww):
     return roi, overlap
 
 
-def compute_regions(T, oct_valid, imm_bgr, signal_frac=SIGNAL_FRAC):
+def compute_regions(T, oct_valid, imm_bgr, signal_frac=SIGNAL_FRAC, channel="red"):
     """AOI and fair region in immuno pixels. AOI = mapped OCT valid tissue (the step-2 overlay
     footprint). Fair region = the part of the AOI where the immuno image has print signal
     (computed inside the AOI, Stage 2). Shared by `run` and the app's step-2 preview, so what
     the user sees before detection is exactly what is used for counting."""
     Hh, Ww = imm_bgr.shape[:2]
     roi, _ = compute_aoi(T, oct_valid, np.ones((Hh, Ww), np.uint8), Hh, Ww)
-    fair = immuno_signal_mask(imm_bgr, roi, signal_frac=signal_frac)
+    fair = immuno_signal_mask(imm_bgr, roi, channel=channel, signal_frac=signal_frac)
     return roi, fair
 
 
@@ -175,6 +177,23 @@ SENS_FACTORS = (0.75, 1.0, 1.25)   # sensitivity rows: radius (or MATLAB thresho
 CHANCE_SHIFT = 3.0                 # chance baseline: shift OCT pores by this x pore spacing ...
 CHANCE_DIRS = 8                    # ... in this many directions
 RADIUS_GRID = tuple(round(f, 2) for f in np.arange(0.10, 1.001, 0.05))   # auto radius: x pore spacing
+
+
+def parse_radius_mode(value):
+    """'auto' | 'fixed' (also 'vast') | a radius > 0 in immuno px (decimal comma allowed), from
+    the CLI flag or the app field. Raises ValueError otherwise."""
+    v = str(value).strip().lower()
+    if v in ("", "auto"):
+        return "auto"
+    if v in ("fixed", "vast"):
+        return "fixed"
+    try:
+        px = float(v.replace(",", "."))
+    except ValueError:
+        px = 0.0
+    if px > 0:
+        return px
+    raise ValueError(f"match radius must be auto, fixed or a number of px > 0, got {value!r}")
 
 
 def _region_stats(shared, in_O, in_I):
@@ -258,8 +277,7 @@ def run(out_dir, points_path, oct_mm=(10.0, 10.0), transform_kind="auto",
     I_lm = np.array([p["i"] for p in pj], float)
 
     # OCT pores within valid tissue = ROI
-    oi = oct_valid[np.clip(Opts[:, 1].astype(int), 0, Hoct - 1),
-                   np.clip(Opts[:, 0].astype(int), 0, Woct - 1)] > 0
+    oi = points_in_mask(oct_valid, Opts)
     O = Opts[oi]
 
     # initial transform from manual landmarks; "auto" = lowest leave-one-out error (Stage 1)
@@ -313,12 +331,12 @@ def run(out_dir, points_path, oct_mm=(10.0, 10.0), transform_kind="auto",
         tinfo["loo_mean_um"] = round(tinfo["loo_mean_px"] * imm_um_px, 1)
         tinfo["loo_max_um"] = round(tinfo["loo_max_px"] * imm_um_px, 1)
     Om = T.apply(O)
-    roi, overlap = compute_regions(T, oct_valid, imm_bgr, signal_frac)       # AOI, fair region
+    roi, overlap = compute_regions(T, oct_valid, imm_bgr, signal_frac,      # AOI, fair region
+                                   channel=meta.get("imm_channel", "red"))
     # immuno frame; used by `porepair sweep` to count detections in the same fair region
     cv2.imwrite(os.path.join(out_dir, "fair_region_mask.png"), (overlap > 0).astype(np.uint8) * 255)
 
-    ii = roi[np.clip(Ipts[:, 1].astype(int), 0, Hh - 1),
-             np.clip(Ipts[:, 0].astype(int), 0, Ww - 1)] > 0
+    ii = points_in_mask(roi, Ipts)
     I = Ipts[ii]
 
     nn_imm = _med_nn(I)
@@ -351,9 +369,8 @@ def run(out_dir, points_path, oct_mm=(10.0, 10.0), transform_kind="auto",
             return _matlab_match(Om_, I_, aO, aI, match_thresh * thr_factor, gate_px=r)[0]
         return _mutual_match(Om_, I_, r)[0]
 
-    def in_ovl(xy):
-        return overlap[np.clip(xy[:, 1].astype(int), 0, Hh - 1),
-                       np.clip(xy[:, 0].astype(int), 0, Ww - 1)] > 0
+    def in_ovl(xy):                     # the chance baseline shifts pores past the image edge
+        return points_in_mask(overlap, xy)
     O_ovl, I_ovl = in_ovl(Om), in_ovl(I)
     n_oct_fair = int(O_ovl.sum())
 
@@ -396,18 +413,14 @@ def run(out_dir, points_path, oct_mm=(10.0, 10.0), transform_kind="auto",
     rsel["chosen_px"] = round(radius, 1)
     rsel["chosen_x_spacing"] = round(radius / nn_imm, 2) if np.isfinite(nn_imm) and nn_imm > 0 else None
 
-    shared, fair_stats, chance = match_and_chance(radius)
+    shared, used_stats, chance = match_and_chance(radius)      # incl. chance numbers
     mO, mI = {s[0] for s in shared}, {s[1] for s in shared}
-    fair_stats = {k: fair_stats[k] for k in ("shared", "oct_only", "imm_only")}
+    fair_stats = {k: used_stats[k] for k in ("shared", "oct_only", "imm_only")}
 
     # Stage 3: sensitivity around the radius actually used (fair region; full AOI alongside)
     sens = {}
     for f in SENS_FACTORS:
-        sh, row, _ = (shared, dict(fair_stats), chance) if f == 1.0 else match_and_chance(radius * f, f)
-        if f == 1.0 and chance:
-            row.update({"chance_frac": chance["chance_frac"],
-                        "expected_chance_shared": round(chance["chance_frac"] * n_oct_fair, 1)})
-            row["excess_shared"] = round(row["shared"] - row["expected_chance_shared"], 1)
+        sh, row, _ = (shared, dict(used_stats), chance) if f == 1.0 else match_and_chance(radius * f, f)
         row.update({"factor": f, "radius_px": round(radius * f, 1), "used": f == 1.0,
                     "full_aoi": _region_stats(sh, np.ones(len(Om), bool), np.ones(len(I), bool))})
         if match_method == "matlab":
@@ -421,8 +434,7 @@ def run(out_dir, points_path, oct_mm=(10.0, 10.0), transform_kind="auto",
                    "registration_loo_max_px": tinfo.get("loo_max_px")}
     if chance:
         chance_info.update(chance)
-        chance_info["expected_chance_shared"] = round(chance["chance_frac"] * n_oct_fair, 1)
-        chance_info["excess_shared"] = round(fair_stats["shared"] - chance_info["expected_chance_shared"], 1)
+        chance_info.update({k: used_stats[k] for k in ("expected_chance_shared", "excess_shared")})
 
     # distances in micrometres
     def oct_um(xy):
@@ -467,15 +479,15 @@ def run(out_dir, points_path, oct_mm=(10.0, 10.0), transform_kind="auto",
         "calibration_um_per_px": {"x": SX, "y": SY, "oct_mm": list(oct_mm)},
         "transform": tinfo,
         "registration_check": reg_check,
-        "oct_detection": meta.get("oct_settings") or {"tophat": 9, "min_dist": 14,
-                                                      "tophat_source": "fixed (older run)",
-                                                      "min_dist_source": "fixed (older run)"},
+        "oct_detection": meta.get("oct_settings") or dict(OCT_FIXED, tophat_source="fixed (older run)",
+                                                          min_dist_source="fixed (older run)"),
         "imm_detection": {"detector": meta.get("imm_detect"), "params": meta.get("imm_params"),
                           "rejected": meta.get("imm_rejected"), "region_mask": meta.get("imm_region_mask")},
         "roi_mm2": roi_mm2,
         "roi_covered_by_print_pct": round(100 * fair_frac, 1),
         "fair_region": {"definition": "AOI ∩ immuno signal", "mm2": round(fair_mm2, 2),
-                        "pct_of_aoi": round(100 * fair_frac, 1), "signal_frac": signal_frac},
+                        "pct_of_aoi": round(100 * fair_frac, 1), "signal_frac": signal_frac,
+                        "channel": meta.get("imm_channel", "red")},
         "counts_full_roi": {"oct": int(len(O)), "imm": int(len(I))},
         "counts_fair_region": {"oct": int(O_ovl.sum()), "imm": int(I_ovl.sum())},
         "match_radius_px": round(radius, 1),
@@ -626,7 +638,7 @@ def _write_report(out_dir, r):
                 f"schaal {t['scale']:.3f}, rotatie {t['rotation_deg']:.1f}°, "
                 f"as-hoek {t['axis_angle_deg']:.1f}° · {t['n_points']} punten")]
     if r.get("registration_check", {}).get("warning"):
-        md += [line("**⚠ Registratiefout is vergelijkbaar met de poriënafstand** — gematchte paren "
+        md += [line("**Let op: registratiefout is vergelijkbaar met de poriënafstand** — gematchte paren "
                     "kunnen een buur-porie zijn; voeg ankerpunten toe.")]
     fr = r.get("fair_region") or {}
     md += [line(f"**AOI** {r['roi_mm2']:.1f} mm² · **eerlijk gebied** (AOI met immuno-signaal) "

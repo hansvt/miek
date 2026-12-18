@@ -23,15 +23,16 @@ THR_GRID = (0.8, 1.0, 1.2, 1.4, 1.6)    # threshold multipliers swept (plus the 
 DIAM_FACTORS = (0.75, 1.0, 1.25)        # x the pore diameter used
 
 
-def load_gt(path):
-    g = json.load(open(path))
+def load_gt(path_or_dict):
+    """Patches from gt_points.json (a path, or the already loaded dict)."""
+    g = json.load(open(path_or_dict)) if isinstance(path_or_dict, str) else path_or_dict
     patches = []
     for p in g.get("patches", []):
         x0, y0, x1, y1 = (float(v) for v in p["rect"])
         pts = np.asarray(p.get("points", []), float).reshape(-1, 2)
         patches.append({"rect": [min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1)], "points": pts})
     if not patches:
-        raise ValueError(f"{path}: no patches")
+        raise ValueError("ground truth has no patches")
     return patches
 
 
@@ -101,15 +102,27 @@ def _pore_diam(meta):
     return float((meta.get("imm_params") or {}).get("pore_diam_px") or 8.0)
 
 
+def detection_fingerprint(out_dir):
+    """What the stored score/sweep belongs to: the immuno detection settings and the number of
+    auto-detected pores. The report shows score/sweep results only while this still matches."""
+    mp = os.path.join(out_dir, "meta.json")
+    p = (json.load(open(mp)).get("imm_params") or {}) if os.path.exists(mp) else {}
+    pts = os.path.join(out_dir, "imm_pts.npy")
+    return {"thr_mult": p.get("thr_mult"), "pore_diam_px": p.get("pore_diam_px"),
+            "n_auto_pts": int(len(np.load(pts))) if os.path.exists(pts) else None}
+
+
 def run_score(out_dir, gt_path, points_path=None, tol_px=None):
     meta = _meta(out_dir)
     diam = _pore_diam(meta)
     tol = float(tol_px) if tol_px else TOL_FRAC * diam
     det, src = load_detections(out_dir, points_path)
-    res = score(det, load_gt(gt_path), tol)
+    gt = json.load(open(gt_path))
+    res = score(det, load_gt(gt), tol)
     res.update({"detections": src, "gt": os.path.basename(gt_path), "tol_px": round(tol, 2),
-                "gt_blind": not json.load(open(gt_path)).get("auto_detections_shown", False),
-                "pore_diam_px": diam, "thr_mult": (meta.get("imm_params") or {}).get("thr_mult")})
+                "gt_blind": not gt.get("auto_detections_shown", False),
+                "pore_diam_px": diam, "thr_mult": (meta.get("imm_params") or {}).get("thr_mult"),
+                "fingerprint": detection_fingerprint(out_dir)})
     with open(os.path.join(out_dir, "detection_score.json"), "w") as f:
         json.dump(res, f, indent=2)
     return res
@@ -150,22 +163,6 @@ def _detect_cropped(img, region, **kw):
     return det["points"][:, ::-1] + [x0, y0]                       # [x, y] full-image px
 
 
-def _count_in(mask, xy):
-    if mask is None or not len(xy):
-        return None if mask is None else 0
-    h, w = mask.shape
-    return int((mask[np.clip(xy[:, 1].astype(int), 0, h - 1), np.clip(xy[:, 0].astype(int), 0, w - 1)] > 0).sum())
-
-
-def _read_mask(path, shape):
-    if not os.path.exists(path):
-        return None
-    m = cv2.imread(path, cv2.IMREAD_GRAYSCALE)
-    if m.shape != shape:
-        m = cv2.resize(m, (shape[1], shape[0]), interpolation=cv2.INTER_NEAREST)
-    return (m > 0).astype(np.uint8)
-
-
 def run_sweep(out_dir, gt_path=None, thr_mults=None, diam_factors=DIAM_FACTORS, progress=print):
     meta = _meta(out_dir)
     img = cv2.imread(meta.get("imm", ""))
@@ -173,10 +170,10 @@ def run_sweep(out_dir, gt_path=None, thr_mults=None, diam_factors=DIAM_FACTORS, 
         raise SystemExit(f"cannot read the immuno image {meta.get('imm')!r} (meta.json)")
     base = detect_kwargs(meta)
     shape = img.shape[:2]
-    region = _read_mask(os.path.join(out_dir, "imm_region_mask.png"), shape)
+    region = D.load_mask(os.path.join(out_dir, "imm_region_mask.png"), shape)
     if region is None:                                  # same default as the detector
         region = D._valid_print(img[:, :, D.CHANNELS[base["channel"]]])
-    fair = _read_mask(os.path.join(out_dir, "fair_region_mask.png"), shape)
+    fair = D.load_mask(os.path.join(out_dir, "fair_region_mask.png"), shape)
     patches = load_gt(gt_path) if gt_path else None
     tol = TOL_FRAC * base["pore_diam"]                  # fixed tolerance for every setting
     thr_mults = sorted(set(thr_mults or THR_GRID) | {round(base["thr_mult"], 2)})
@@ -186,7 +183,8 @@ def run_sweep(out_dir, gt_path=None, thr_mults=None, diam_factors=DIAM_FACTORS, 
             kw = dict(base, thr_mult=t, pore_diam=round(base["pore_diam"] * f, 2))
             xy = _detect_cropped(img, region, **kw)
             row = {"thr_mult": t, "diam_factor": f, "pore_diam_px": kw["pore_diam"],
-                   "n_region": int(len(xy)), "n_fair": _count_in(fair, xy),
+                   "n_region": int(len(xy)),
+                   "n_fair": None if fair is None else int(D.points_in_mask(fair, xy).sum()),
                    "used": bool(abs(t - base["thr_mult"]) < 1e-6 and f == 1.0)}
             if patches:
                 row.update({k: v for k, v in score(xy, patches, tol)["pooled"].items()
@@ -197,7 +195,8 @@ def run_sweep(out_dir, gt_path=None, thr_mults=None, diam_factors=DIAM_FACTORS, 
     best = max((r for r in rows if r.get("f1") is not None), key=lambda r: r["f1"], default=None)
     res = {"base": {"thr_mult": base["thr_mult"], "pore_diam_px": base["pore_diam"]},
            "tol_px": round(tol, 2), "gt": os.path.basename(gt_path) if gt_path else None,
-           "has_fair_region": fair is not None, "rows": rows, "best_f1": best}
+           "has_fair_region": fair is not None, "rows": rows, "best_f1": best,
+           "fingerprint": detection_fingerprint(out_dir)}
     with open(os.path.join(out_dir, "detection_sweep.json"), "w") as f:
         json.dump(res, f, indent=2)
     with open(os.path.join(out_dir, "detection_sweep.csv"), "w", newline="") as f:
